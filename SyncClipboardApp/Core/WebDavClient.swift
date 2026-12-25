@@ -45,7 +45,7 @@ final class InsecureSessionDelegate: NSObject, URLSessionDelegate {
     }
 }
 
-final class WebDavClient {
+actor WebDavClient {
     private let baseURL: String
     private let authHeader: String?
     private let session: URLSession
@@ -210,9 +210,14 @@ final class WebDavClient {
             _ = try? await testAndInitializeDirectories()
             req = makeRequest(url: jsonURL, method: "PUT", contentType: "application/json; charset=utf-8")
             let (_, retryResp) = try await session.upload(for: req, from: body)
-            if let retryHttp = retryResp as? HTTPURLResponse, (200...299).contains(retryHttp.statusCode) {
-                return
+            guard let retryHttp = retryResp as? HTTPURLResponse else {
+                throw WebDavError.httpStatus(-1, "无效响应")
             }
+            if retryHttp.statusCode == 401 { throw WebDavError.unauthorized }
+            guard (200...299).contains(retryHttp.statusCode) else {
+                throw WebDavError.httpStatus(retryHttp.statusCode, "上传 SyncClipboard.json 失败")
+            }
+            return
         }
         guard (200...299).contains(http.statusCode) else {
             throw WebDavError.httpStatus(http.statusCode, "上传 SyncClipboard.json 失败")
@@ -234,9 +239,14 @@ final class WebDavClient {
         if http.statusCode == 404 || http.statusCode == 409 {
             try await ensureRemoteFileDirectory(force: true)
             let (_, retryResp) = try await session.upload(for: req, from: data)
-            if let retryHttp = retryResp as? HTTPURLResponse, (200...299).contains(retryHttp.statusCode) {
-                return
+            guard let retryHttp = retryResp as? HTTPURLResponse else {
+                throw WebDavError.httpStatus(-1, "无效响应")
             }
+            if retryHttp.statusCode == 401 { throw WebDavError.unauthorized }
+            guard (200...299).contains(retryHttp.statusCode) else {
+                throw WebDavError.httpStatus(retryHttp.statusCode, "上传附件 \(pureName) 失败")
+            }
+            return
         }
         guard (200...299).contains(http.statusCode) else {
             throw WebDavError.httpStatus(http.statusCode, "上传附件 \(pureName) 失败")
@@ -304,9 +314,14 @@ final class WebDavClient {
         if http.statusCode == 404 || http.statusCode == 409 {
             try await ensureRemoteFileDirectory(force: true)
             let (_, retryResp) = try await session.upload(for: req, fromFile: localFileURL)
-            if let retryHttp = retryResp as? HTTPURLResponse, (200...299).contains(retryHttp.statusCode) {
-                return
+            guard let retryHttp = retryResp as? HTTPURLResponse else {
+                throw WebDavError.httpStatus(-1, "无效响应")
             }
+            if retryHttp.statusCode == 401 { throw WebDavError.unauthorized }
+            guard (200...299).contains(retryHttp.statusCode) else {
+                throw WebDavError.httpStatus(retryHttp.statusCode, "上传附件 \(pureName) 失败")
+            }
+            return
         }
         guard (200...299).contains(http.statusCode) else {
             throw WebDavError.httpStatus(http.statusCode, "上传附件 \(pureName) 失败")
@@ -314,7 +329,7 @@ final class WebDavClient {
     }
 
     /// 带瞬态错误重试的通用请求包装器（对齐原版 RetryTimes）
-    func withRetry<T>(retryTimes: Int, operation: () async throws -> T) async throws -> T {
+    nonisolated func withRetry<T>(retryTimes: Int, operation: () async throws -> T) async throws -> T {
         let attempts = max(0, min(5, retryTimes))
         var lastError: Error?
         for idx in 0...attempts {
@@ -339,7 +354,7 @@ final class WebDavClient {
 
             if idx < attempts {
                 let delayNs = UInt64(min(8, idx + 1)) * 1_000_000_000
-                try? await Task.sleep(nanoseconds: delayNs)
+                try await Task.sleep(nanoseconds: delayNs)
             }
         }
         throw lastError ?? WebDavError.httpStatus(-1, "请求重试失败")

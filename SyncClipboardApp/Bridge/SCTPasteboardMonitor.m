@@ -51,11 +51,11 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
 @interface SCTPasteboardMonitor () {
     int _darwinNotifyToken;
     BOOL _isMonitoring;
+    BOOL _isWritingSelf;
 }
 @property (nonatomic, copy, nullable) SCTPasteboardChangeHandler changeHandler;
 @property (nonatomic, assign) NSInteger lastObservedChangeCount;
 @property (nonatomic, assign) NSInteger lastSelfWrittenChangeCount;
-@property (nonatomic, assign) NSTimeInterval suppressUntilTimestamp;
 @property (nonatomic, strong, nullable) dispatch_source_t fallbackTimer;
 @end
 
@@ -76,7 +76,7 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
         _darwinNotifyToken = NOTIFY_TOKEN_INVALID;
         _lastObservedChangeCount = [UIPasteboard generalPasteboard].changeCount;
         _lastSelfWrittenChangeCount = -1;
-        _suppressUntilTimestamp = 0;
+        _isWritingSelf = NO;
     }
     return self;
 }
@@ -124,6 +124,9 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
 }
 
 - (void)checkPasteboardIfNeeded {
+    if (_isWritingSelf) {
+        return;
+    }
     UIPasteboard *pb = [UIPasteboard generalPasteboard];
     NSInteger currentCount = pb.changeCount;
     if (currentCount == self.lastObservedChangeCount) {
@@ -131,9 +134,8 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
     }
     self.lastObservedChangeCount = currentCount;
 
-    // 过滤由本程序刚写入剪贴板引发的回环变更
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (currentCount == self.lastSelfWrittenChangeCount || now < self.suppressUntilTimestamp) {
+    // 精准过滤由本程序静默写入剪贴板引发的回环变更（不使用全局时间窗，避免吞掉用户紧随其后的主动复制）
+    if (currentCount == self.lastSelfWrittenChangeCount) {
         return;
     }
 
@@ -149,40 +151,55 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
     payload.changeCount = pb.changeCount;
     payload.kind = SCTClipboardItemKindEmpty;
 
-    // 0. 优先检测是否包含真实存在的本地文件 URL（public.file-url），兼容 iPadOS 文件 App 复制单个/多个文件
-    NSMutableArray<NSURL *> *resolvedFiles = [NSMutableArray array];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSDictionary<NSString *, id> *item in pb.items) {
-        id rawFileVal = item[@"public.file-url"];
-        if (!rawFileVal) continue;
-        NSURL *candidateURL = nil;
-        if ([rawFileVal isKindOfClass:[NSURL class]]) {
-            candidateURL = (NSURL *)rawFileVal;
-        } else if ([rawFileVal isKindOfClass:[NSData class]]) {
-            NSString *urlStr = [[NSString alloc] initWithData:(NSData *)rawFileVal encoding:NSUTF8StringEncoding];
-            if (urlStr.length > 0) {
-                candidateURL = [NSURL URLWithString:urlStr];
-            }
-        } else if ([rawFileVal isKindOfClass:[NSString class]]) {
-            candidateURL = [NSURL URLWithString:(NSString *)rawFileVal];
-        }
-        if (candidateURL && candidateURL.isFileURL && candidateURL.path.length > 0 && [fm fileExistsAtPath:candidateURL.path]) {
-            [resolvedFiles addObject:candidateURL];
+    // 先仅拉取轻量 UTI 类型元数据（不拷贝实际内容字节），避免对大图片/富文本触发冗余跨进程反序列化
+    NSArray<NSArray<NSString *> *> *itemTypeSets = [pb pasteboardTypesForItemSet:nil];
+    NSArray<NSString *> *firstItemTypes = itemTypeSets.firstObject ?: (pb.pasteboardTypes ?: @[]);
+
+    BOOL hasFileURLType = NO;
+    for (NSArray<NSString *> *typeList in itemTypeSets) {
+        if ([typeList containsObject:@"public.file-url"]) {
+            hasFileURLType = YES;
+            break;
         }
     }
-    if (resolvedFiles.count > 0) {
-        payload.kind = SCTClipboardItemKindFile;
-        payload.fileURLs = [resolvedFiles copy];
-        return payload;
+    if (!hasFileURLType && [firstItemTypes containsObject:@"public.file-url"]) {
+        hasFileURLType = YES;
+    }
+
+    // 0. 仅当元数据明确包含 public.file-url 时才读取文件项，兼容 iPadOS 文件 App 复制单个/多个文件
+    if (hasFileURLType) {
+        NSMutableArray<NSURL *> *resolvedFiles = [NSMutableArray array];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray<NSDictionary<NSString *, id> *> *allItems = pb.items;
+        for (NSDictionary<NSString *, id> *item in allItems) {
+            id rawFileVal = item[@"public.file-url"];
+            if (!rawFileVal) continue;
+            NSURL *candidateURL = nil;
+            if ([rawFileVal isKindOfClass:[NSURL class]]) {
+                candidateURL = (NSURL *)rawFileVal;
+            } else if ([rawFileVal isKindOfClass:[NSData class]]) {
+                NSString *urlStr = [[NSString alloc] initWithData:(NSData *)rawFileVal encoding:NSUTF8StringEncoding];
+                if (urlStr.length > 0) {
+                    candidateURL = [NSURL URLWithString:urlStr];
+                }
+            } else if ([rawFileVal isKindOfClass:[NSString class]]) {
+                candidateURL = [NSURL URLWithString:(NSString *)rawFileVal];
+            }
+            if (candidateURL && candidateURL.isFileURL && candidateURL.path.length > 0 && [fm fileExistsAtPath:candidateURL.path]) {
+                [resolvedFiles addObject:candidateURL];
+            }
+        }
+        if (resolvedFiles.count > 0) {
+            payload.kind = SCTClipboardItemKindFile;
+            payload.fileURLs = [resolvedFiles copy];
+            return payload;
+        }
     }
 
     // 判断首个剪贴板项的类型优先级（区分纯图片复制与带富文本的字符串复制）
-    NSDictionary<NSString *, id> *firstItem = pb.items.firstObject;
-    NSArray<NSString *> *keys = firstItem.allKeys ?: @[];
-
     BOOL hasTextKey = NO;
     BOOL hasImageKey = NO;
-    for (NSString *uti in keys) {
+    for (NSString *uti in firstItemTypes) {
         NSString *lower = uti.lowercaseString;
         if ([lower containsString:@"utf8"] || [lower containsString:@"text"] || [lower containsString:@"string"] || [lower isEqualToString:@"public.url"]) {
             hasTextKey = YES;
@@ -195,7 +212,7 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
     // 若包含图片且不含普通文本（例如截图、相册复制图片、网页右键复制图片），优先保留原始动图/无损字节
     if ((hasImageKey && !hasTextKey) || (pb.hasImages && !pb.hasStrings)) {
         NSString *ext = nil;
-        NSData *imgData = [self extractBestImageDataFromPasteboard:pb outExtension:&ext];
+        NSData *imgData = [self extractBestImageDataFromPasteboard:pb availableTypes:firstItemTypes outExtension:&ext];
         if (imgData.length > 0) {
             payload.kind = SCTClipboardItemKindImage;
             payload.pngData = imgData;
@@ -218,7 +235,7 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
     // 兜底：若文本为空但仍有图片（如富文本容器内仅有单张图片）
     if (pb.hasImages) {
         NSString *ext = nil;
-        NSData *imgData = [self extractBestImageDataFromPasteboard:pb outExtension:&ext];
+        NSData *imgData = [self extractBestImageDataFromPasteboard:pb availableTypes:firstItemTypes outExtension:&ext];
         if (imgData.length > 0) {
             payload.kind = SCTClipboardItemKindImage;
             payload.pngData = imgData;
@@ -231,27 +248,41 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
 }
 
 - (nullable NSData *)extractBestImageDataFromPasteboard:(UIPasteboard *)pb
-                                          outExtension:(NSString * _Nullable * _Nullable)outExt {
-    NSData *pngData = [pb dataForPasteboardType:@"public.png"];
-    NSUInteger pngFrames = 0;
-    BOOL pngValid = SCTDetectImageMetadata(pngData, NULL, &pngFrames);
-    if (pngValid && pngFrames > 1) {
-        if (outExt) *outExt = @"png";
-        return pngData;
+                                         availableTypes:(NSArray<NSString *> *)availableTypes
+                                           outExtension:(NSString * _Nullable * _Nullable)outExt {
+    NSSet<NSString *> *typeSet = [NSSet setWithArray:availableTypes ?: @[]];
+    BOOL checkAll = (typeSet.count == 0);
+
+    NSData *pngData = nil;
+    BOOL pngValid = NO;
+    if (checkAll || [typeSet containsObject:@"public.png"]) {
+        pngData = [pb dataForPasteboardType:@"public.png"];
+        NSUInteger pngFrames = 0;
+        pngValid = SCTDetectImageMetadata(pngData, NULL, &pngFrames);
+        if (pngValid && pngFrames > 1) {
+            if (outExt) *outExt = @"png";
+            return pngData;
+        }
     }
 
-    NSData *gifData = [pb dataForPasteboardType:@"com.compuserve.gif"];
-    if (SCTDetectImageMetadata(gifData, NULL, NULL)) {
-        if (outExt) *outExt = @"gif";
-        return gifData;
+    if (checkAll || [typeSet containsObject:@"com.compuserve.gif"]) {
+        NSData *gifData = [pb dataForPasteboardType:@"com.compuserve.gif"];
+        if (SCTDetectImageMetadata(gifData, NULL, NULL)) {
+            if (outExt) *outExt = @"gif";
+            return gifData;
+        }
     }
 
-    NSData *webpData = [pb dataForPasteboardType:@"org.webmproject.webp"];
-    NSUInteger webpFrames = 0;
-    BOOL webpValid = SCTDetectImageMetadata(webpData, NULL, &webpFrames);
-    if (webpValid && webpFrames > 1) {
-        if (outExt) *outExt = @"webp";
-        return webpData;
+    NSData *webpData = nil;
+    BOOL webpValid = NO;
+    if (checkAll || [typeSet containsObject:@"org.webmproject.webp"]) {
+        webpData = [pb dataForPasteboardType:@"org.webmproject.webp"];
+        NSUInteger webpFrames = 0;
+        webpValid = SCTDetectImageMetadata(webpData, NULL, &webpFrames);
+        if (webpValid && webpFrames > 1) {
+            if (outExt) *outExt = @"webp";
+            return webpData;
+        }
     }
 
     if (pngValid) {
@@ -263,10 +294,12 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
         return webpData;
     }
 
-    NSData *jpegData = [pb dataForPasteboardType:@"public.jpeg"];
-    if (SCTDetectImageMetadata(jpegData, NULL, NULL)) {
-        if (outExt) *outExt = @"jpg";
-        return jpegData;
+    if (checkAll || [typeSet containsObject:@"public.jpeg"]) {
+        NSData *jpegData = [pb dataForPasteboardType:@"public.jpeg"];
+        if (SCTDetectImageMetadata(jpegData, NULL, NULL)) {
+            if (outExt) *outExt = @"jpg";
+            return jpegData;
+        }
     }
 
     UIImage *img = pb.image;
@@ -282,12 +315,13 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
     if (!text) return NO;
     __block BOOL ok = NO;
     void (^work)(void) = ^{
-        self.suppressUntilTimestamp = [[NSDate date] timeIntervalSince1970] + 0.9;
+        self->_isWritingSelf = YES;
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         pb.string = text;
         NSInteger afterCount = pb.changeCount;
         self.lastSelfWrittenChangeCount = afterCount;
         self.lastObservedChangeCount = afterCount;
+        self->_isWritingSelf = NO;
         ok = YES;
     };
     if ([NSThread isMainThread]) {
@@ -323,12 +357,13 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
 
     __block BOOL ok = NO;
     void (^work)(void) = ^{
-        self.suppressUntilTimestamp = [[NSDate date] timeIntervalSince1970] + 0.9;
+        self->_isWritingSelf = YES;
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         pb.items = @[@{ pasteboardType: dataToWrite }];
         NSInteger afterCount = pb.changeCount;
         self.lastSelfWrittenChangeCount = afterCount;
         self.lastObservedChangeCount = afterCount;
+        self->_isWritingSelf = NO;
         ok = YES;
     };
     if ([NSThread isMainThread]) {

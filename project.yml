@@ -44,6 +44,7 @@ targets:
       - sdk: WidgetKit.framework
       - sdk: AVFoundation.framework
       - sdk: CryptoKit.framework
+      - sdk: Security.framework
       - sdk: UniformTypeIdentifiers.framework
       - sdk: ImageIO.framework
       - sdk: Network.framework
@@ -68,5 +69,7 @@ targets:
     dependencies:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
+      - sdk: CryptoKit.framework
+      - sdk: Security.framework
       - sdk: AppIntents.framework
         weak: true

@@ -99,8 +99,12 @@ void SCTInitializeFrontBoardSystemShell(void) {
 }
 
 - (void)setSilentAudioKeepAliveEnabled:(BOOL)enabled {
+    BOOL wasActive = self.audioEnabled || (self.silentPlayer != nil);
     self.audioEnabled = enabled;
     if (!enabled) {
+        if (!wasActive) {
+            return;
+        }
         if (self.silentPlayer) {
             [self.silentPlayer stop];
             self.silentPlayer = nil;

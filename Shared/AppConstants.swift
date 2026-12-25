@@ -24,10 +24,20 @@ enum AppConstants {
 }
 
 enum SharedContainer {
-    /// 获取主程序与小组件共享的 App Group 目录。
+    private static let cachedRootDirectoryURL: URL = resolveDirectoryURL()
+    private static let cachedTempTransferDirURL: URL = createSubdirectory("transfer_cache")
+    private static let cachedHistoryDirURL: URL = createSubdirectory("history")
+    private static let cachedHistoryItemsDirURL: URL = createSubdirectory("history/items")
+    private static let cachedReceivedTempDirURL: URL = createSubdirectory("received_temp")
+
+    /// 获取主程序与小组件共享的 App Group 目录（启动期解析并缓存，避免高频轮询/心跳重复查询文件系统）。
     /// 针对 TrollStore 下主程序脱沙盒（no-sandbox）可能导致标准 API 返回 nil 的边界情况，
     /// 自动扫描 /var/mobile/Containers/Shared/AppGroup 匹配元数据 plist 进行兜底。
     static func directoryURL() -> URL {
+        cachedRootDirectoryURL
+    }
+
+    private static func resolveDirectoryURL() -> URL {
         let fm = FileManager.default
         if let groupURL = fm.containerURL(forSecurityApplicationGroupIdentifier: AppConstants.appGroupID) {
             try? fm.createDirectory(at: groupURL, withIntermediateDirectories: true)
@@ -55,43 +65,41 @@ enum SharedContainer {
         return doc
     }
 
+    private static func createSubdirectory(_ relativePath: String) -> URL {
+        let url = cachedRootDirectoryURL.appendingPathComponent(relativePath, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
     static var configFileURL: URL {
-        directoryURL().appendingPathComponent("config.json")
+        cachedRootDirectoryURL.appendingPathComponent("config.json")
     }
 
     static var statusFileURL: URL {
-        directoryURL().appendingPathComponent("status.json")
+        cachedRootDirectoryURL.appendingPathComponent("status.json")
     }
 
     static var commandFileURL: URL {
-        directoryURL().appendingPathComponent("pending_command.json")
+        cachedRootDirectoryURL.appendingPathComponent("pending_command.json")
     }
 
     static var tempTransferDirURL: URL {
-        let url = directoryURL().appendingPathComponent("transfer_cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
+        cachedTempTransferDirURL
     }
 
     static var historyDirURL: URL {
-        let url = directoryURL().appendingPathComponent("history", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
+        cachedHistoryDirURL
     }
 
     static var historyIndexFileURL: URL {
-        historyDirURL.appendingPathComponent("index.json")
+        cachedHistoryDirURL.appendingPathComponent("index.json")
     }
 
     static var historyItemsDirURL: URL {
-        let url = historyDirURL.appendingPathComponent("items", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
+        cachedHistoryItemsDirURL
     }
 
     static var receivedTempDirURL: URL {
-        let url = directoryURL().appendingPathComponent("received_temp", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
+        cachedReceivedTempDirURL
     }
 }

@@ -28,7 +28,7 @@ enum OTPExtractor {
 
     private static let semanticKeywordRegex: NSRegularExpression = {
         let pattern =
-            "(?:验证|校验|动态|授权|安全|随机|确认|登录|认证|短信)码|动态密码|一次性密码|口令" +
+            "(?:验证|校验|动态|授权|安全|随机|确认|登录|认证|短信)码|(?<!错误|故障|状态|股票|邮政|地区|异常|返回|响应)代码|动态密码|一次性密码|口令" +
             "|\\b(?:verification|security|login|auth(?:entication)?|confirm(?:ation)?|one[- ]time)\\s*(?:code|passcode|password)\\b" +
             "|\\b(?:passcode|otp|2fa|pin\\s*code)\\b|\\bcode\\b" +
             "|\\b(?:verify\\s+your|complete\\s+verification)\\b"
@@ -51,7 +51,7 @@ enum OTPExtractor {
 
     private static let forwardOTPRegex: NSRegularExpression = {
         let pattern =
-            "(?:(?:验证|校验|动态|授权|安全|随机|确认|登录|认证|短信)码|代码|动态密码|一次性密码|口令" +
+            "(?:(?:验证|校验|动态|授权|安全|随机|确认|登录|认证|短信)码|(?<!错误|故障|状态|股票|邮政|地区|异常|返回|响应)代码|动态密码|一次性密码|口令" +
             "|\\b(?:verification|security|login|auth(?:entication)?|confirm(?:ation)?|one[- ]time)\\s*(?:code|passcode|password)\\b" +
             "|\\b(?:passcode|otp|2fa|pin\\s*code|code)\\b)" +
             "[^。！？!;\\n]{0,48}?(?:G-|<#>)?" +

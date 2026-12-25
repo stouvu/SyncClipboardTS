@@ -26,6 +26,13 @@
 - (void)invalidate;
 @end
 
+@interface SCTWeakViewBox : NSObject
+@property (nonatomic, weak, nullable) UIView *view;
+@end
+
+@implementation SCTWeakViewBox
+@end
+
 static const void *kSCTInteractiveCardAssocKey = &kSCTInteractiveCardAssocKey;
 
 /// 动态注册支持局部交互 + 外部区域 100% 穿透的 UIRootSceneWindow 子类。
@@ -45,7 +52,8 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
                 if (win.hidden || win.alpha <= 0.01) {
                     return NO;
                 }
-                UIView *card = objc_getAssociatedObject(_self, kSCTInteractiveCardAssocKey);
+                SCTWeakViewBox *box = objc_getAssociatedObject(_self, kSCTInteractiveCardAssocKey);
+                UIView *card = box.view;
                 if (!card || card.hidden || card.alpha <= 0.01 || !card.superview) {
                     return NO;
                 }
@@ -59,7 +67,8 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
                 if (win.hidden || win.alpha <= 0.01) {
                     return nil;
                 }
-                UIView *card = objc_getAssociatedObject(_self, kSCTInteractiveCardAssocKey);
+                SCTWeakViewBox *box = objc_getAssociatedObject(_self, kSCTInteractiveCardAssocKey);
+                UIView *card = box.view;
                 if (!card || card.hidden || card.alpha <= 0.01 || !card.superview) {
                     return nil;
                 }
@@ -135,6 +144,7 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
 @property (nonatomic, assign) BOOL isBannerVisible;
 @property (nonatomic, assign) CGFloat currentTopY;
 @property (nonatomic, assign) NSUInteger presentationToken;
+@property (nonatomic, assign) NSTimeInterval currentDurationSeconds;
 
 @property (nonatomic, copy, nullable) void (^onShareBlock)(void);
 @property (nonatomic, copy, nullable) void (^onDeleteBlock)(void);
@@ -189,6 +199,12 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
             [weakSelf dismissAnimated:NO];
         }
     });
+    if (_lockNotifyToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t initialState = 0;
+        if (notify_get_state(_lockNotifyToken, &initialState) == NOTIFY_STATUS_OK) {
+            _isScreenLocked = (initialState != 0);
+        }
+    }
 }
 
 - (UIInterfaceOrientation)activeForegroundSceneOrientation {
@@ -332,7 +348,9 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
     card.layer.shadowOpacity = 0.5;
     [rotContainer addSubview:card];
 
-    objc_setAssociatedObject(win, kSCTInteractiveCardAssocKey, card, OBJC_ASSOCIATION_ASSIGN);
+    SCTWeakViewBox *cardBox = [[SCTWeakViewBox alloc] init];
+    cardBox.view = card;
+    objc_setAssociatedObject(win, kSCTInteractiveCardAssocKey, cardBox, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     // 2. 内层磨砂玻璃卡片（UIBlurEffectStyleSystemUltraThinMaterialDark + 深色亚克力底色 + Continuous Squircle 圆角 + 1pt 半透明白边）
     UIBlurEffect *blurEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
@@ -569,6 +587,7 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
 
         self.presentationToken += 1;
         NSUInteger activeToken = self.presentationToken;
+        self.currentDurationSeconds = durationSeconds;
 
         self.onShareBlock = onShare;
         self.onDeleteBlock = onDelete;
@@ -607,15 +626,22 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
             self.cardShadowView.alpha = 1.0;
         } completion:nil];
 
-        if (durationSeconds > 0.1) {
-            __weak typeof(self) weakSelf = self;
-            self.autoDismissTimer = [NSTimer scheduledTimerWithTimeInterval:durationSeconds repeats:NO block:^(NSTimer * _Nonnull timer) {
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf || strongSelf.presentationToken != activeToken) return;
-                [strongSelf dismissAnimated:YES];
-            }];
-        }
+        [self scheduleAutoDismissTimerIfNeededWithToken:activeToken];
     });
+}
+
+- (void)scheduleAutoDismissTimerIfNeededWithToken:(NSUInteger)activeToken {
+    [self.autoDismissTimer invalidate];
+    self.autoDismissTimer = nil;
+    if (self.currentDurationSeconds <= 0.1 || !self.isBannerVisible) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    self.autoDismissTimer = [NSTimer scheduledTimerWithTimeInterval:self.currentDurationSeconds repeats:NO block:^(NSTimer * _Nonnull timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.presentationToken != activeToken) return;
+        [strongSelf dismissAnimated:YES];
+    }];
 }
 
 - (void)dismissAnimated:(BOOL)animated {
@@ -710,6 +736,8 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
                              animations:^{
                 self.cardShadowView.transform = CGAffineTransformIdentity;
             } completion:nil];
+            // 拖拽未达关闭阈值弹回后恢复自动收起定时器，避免弹窗永久滞留顶部
+            [self scheduleAutoDismissTimerIfNeededWithToken:self.presentationToken];
         }
     }
 }

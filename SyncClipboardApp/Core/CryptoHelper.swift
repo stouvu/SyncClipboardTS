@@ -13,16 +13,18 @@ enum CryptoHelper {
         return sha256UpperHex(Data(text.utf8))
     }
 
-    /// 流式计算大文件 SHA-256（分块 256KB 读取，防止内存峰值过大）
+    /// 流式计算大文件 SHA-256（分块 256KB 读取，防止内存峰值过大；使用 throwing read 避免 NSException 崩溃）
     static func sha256UpperHex(fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
         let chunkSize = 256 * 1024
         while true {
-            let chunk: Data? = autoreleasepool {
-                let d = handle.readData(ofLength: chunkSize)
-                return d.isEmpty ? nil : d
+            let chunk: Data? = try autoreleasepool {
+                guard let data = try handle.read(upToCount: chunkSize), !data.isEmpty else {
+                    return nil
+                }
+                return data
             }
             guard let data = chunk else { break }
             hasher.update(data: data)

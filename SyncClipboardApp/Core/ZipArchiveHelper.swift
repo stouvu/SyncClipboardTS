@@ -259,9 +259,15 @@ enum ZipArchiveHelper {
         return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
-    /// 写入标准 Store (Method 0) + UTF-8 Flag (0x0800) PKWARE ZIP32 文件，流式读写避免大文件 OOM
+    /// 写入标准 Store (Method 0) + UTF-8 Flag (0x0800) PKWARE ZIP32 文件，流式读写避免大文件 OOM 与 NSException 崩溃
     private static func writeStoreZipArchive(entries: [CollectedEntry], to zipURL: URL) throws {
-        FileManager.default.createFile(atPath: zipURL.path, contents: nil)
+        guard entries.count <= Int(UInt16.max) else {
+            throw ZipArchiveError.ioFailed("条目数量超出 ZIP32 上限（65535）")
+        }
+
+        guard FileManager.default.createFile(atPath: zipURL.path, contents: nil) else {
+            throw ZipArchiveError.ioFailed("无法创建归档文件 \(zipURL.lastPathComponent)")
+        }
         let outHandle = try FileHandle(forWritingTo: zipURL)
         defer { try? outHandle.close() }
 
@@ -270,18 +276,22 @@ enum ZipArchiveHelper {
         let utf8Flag: UInt16 = 0x0800 // Bit 11: Language encoding flag (UTF-8)
 
         for entry in entries {
-            let offset64 = outHandle.offsetInFile
+            let offset64 = try outHandle.offset()
             if offset64 > UInt64(UInt32.max) {
                 throw ZipArchiveError.fileTooLarge("归档总大小超过 4GB")
             }
             let localHeaderOffset = UInt32(offset64)
             let nameData = Data(entry.utf8NameBytes)
+            guard nameData.count <= Int(UInt16.max) else {
+                throw ZipArchiveError.ioFailed("归档内路径名过长：\(entry.entryName)")
+            }
             let nameLen = UInt16(nameData.count)
 
             var crc: UInt32 = 0
-            let size32 = UInt32(entry.fileSize)
+            var writtenBytes: UInt64 = 0
+            let initialSize32 = UInt32(entry.fileSize)
 
-            // 预写 30 字节 Local File Header（若为文件则写完数据后回填 CRC32）
+            // 预写 30 字节 Local File Header（若为文件则写完数据后回填 CRC32 与实际写入字节数）
             var localHeader = Data(capacity: 30 + nameData.count)
             localHeader.appendLE(UInt32(0x04034B50)) // Local file header signature
             localHeader.appendLE(UInt16(20))         // Version needed to extract (2.0)
@@ -290,13 +300,13 @@ enum ZipArchiveHelper {
             localHeader.appendLE(dosTime)            // Last mod file time
             localHeader.appendLE(dosDate)            // Last mod file date
             localHeader.appendLE(UInt32(0))          // CRC-32 placeholder (offset +14)
-            localHeader.appendLE(size32)             // Compressed size
-            localHeader.appendLE(size32)             // Uncompressed size
+            localHeader.appendLE(initialSize32)      // Compressed size (offset +18)
+            localHeader.appendLE(initialSize32)      // Uncompressed size (offset +22)
             localHeader.appendLE(nameLen)            // File name length
             localHeader.appendLE(UInt16(0))          // Extra field length
             localHeader.append(nameData)
 
-            outHandle.write(localHeader)
+            try outHandle.write(contentsOf: localHeader)
 
             if !entry.isDirectory, let srcURL = entry.sourceURL {
                 let inHandle = try FileHandle(forReadingFrom: srcURL)
@@ -304,29 +314,39 @@ enum ZipArchiveHelper {
 
                 let chunkSize = 256 * 1024
                 while true {
-                    let chunk: Data? = autoreleasepool {
-                        let d = inHandle.readData(ofLength: chunkSize)
-                        return d.isEmpty ? nil : d
+                    let chunk: Data? = try autoreleasepool {
+                        guard let data = try inHandle.read(upToCount: chunkSize), !data.isEmpty else {
+                            return nil
+                        }
+                        return data
                     }
                     guard let data = chunk else { break }
+                    writtenBytes += UInt64(data.count)
+                    if writtenBytes > UInt64(UInt32.max) {
+                        throw ZipArchiveError.fileTooLarge(srcURL.lastPathComponent)
+                    }
                     crc = crc32Update(crc: crc, data: data)
-                    outHandle.write(data)
+                    try outHandle.write(contentsOf: data)
                 }
 
-                // 回填 Local File Header 中的 CRC-32（位于 localHeaderOffset + 14）
-                let endOffset = outHandle.offsetInFile
+                let actualSize32 = UInt32(writtenBytes)
+                // 回填 Local File Header 中的 CRC-32 与实际压缩/未压缩长度（位于 localHeaderOffset + 14）
+                let endOffset = try outHandle.offset()
                 try outHandle.seek(toOffset: UInt64(localHeaderOffset) + 14)
-                var crcBytes = Data(capacity: 4)
-                crcBytes.appendLE(crc)
-                outHandle.write(crcBytes)
+                var patchBytes = Data(capacity: 12)
+                patchBytes.appendLE(crc)
+                patchBytes.appendLE(actualSize32)
+                patchBytes.appendLE(actualSize32)
+                try outHandle.write(contentsOf: patchBytes)
                 try outHandle.seek(toOffset: endOffset)
             }
 
+            let finalSize32 = entry.isDirectory ? 0 : UInt32(writtenBytes)
             let externalAttrs: UInt32 = entry.isDirectory ? 0x10 : 0x20
             centralRecords.append(CentralRecord(
                 nameData: nameData,
                 crc32: crc,
-                size32: size32,
+                size32: finalSize32,
                 localHeaderOffset: localHeaderOffset,
                 externalAttrs: externalAttrs,
                 modTime: dosTime,
@@ -334,7 +354,7 @@ enum ZipArchiveHelper {
             ))
         }
 
-        let cdOffset64 = outHandle.offsetInFile
+        let cdOffset64 = try outHandle.offset()
         if cdOffset64 > UInt64(UInt32.max) {
             throw ZipArchiveError.fileTooLarge("Central Directory 偏移超过 4GB")
         }
@@ -361,10 +381,10 @@ enum ZipArchiveHelper {
             cdData.appendLE(rec.localHeaderOffset)        // Relative offset of local header
             cdData.append(rec.nameData)
         }
-        outHandle.write(cdData)
+        try outHandle.write(contentsOf: cdData)
 
         let cdSize = UInt32(cdData.count)
-        let entryCount = UInt16(min(centralRecords.count, Int(UInt16.max)))
+        let entryCount = UInt16(centralRecords.count)
 
         var eocd = Data(capacity: 22)
         eocd.appendLE(UInt32(0x06054B50)) // End of central dir signature
@@ -375,7 +395,7 @@ enum ZipArchiveHelper {
         eocd.appendLE(cdSize)             // Size of central directory
         eocd.appendLE(cdOffset)           // Offset of start of central directory
         eocd.appendLE(UInt16(0))          // ZIP file comment length
-        outHandle.write(eocd)
+        try outHandle.write(contentsOf: eocd)
     }
 
     private static let crc32Table: [UInt32] = {

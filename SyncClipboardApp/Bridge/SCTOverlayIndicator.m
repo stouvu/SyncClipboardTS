@@ -179,6 +179,12 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
         weakSelf.isScreenLocked = (state != 0);
         [weakSelf refreshVisibilityAndAnimation];
     });
+    if (_lockNotifyToken != NOTIFY_TOKEN_INVALID) {
+        uint64_t initialState = 0;
+        if (notify_get_state(_lockNotifyToken, &initialState) == NOTIFY_STATUS_OK) {
+            _isScreenLocked = (initialState != 0);
+        }
+    }
 }
 
 - (UIInterfaceOrientation)activeForegroundSceneOrientation {

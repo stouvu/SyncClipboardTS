@@ -35,7 +35,7 @@ enum WidgetWakeHelper {
             return
         }
 
-        CommandQueueStore.enqueue(.wakeOnly)
+        CommandQueueStore.enqueue(.wakeOnly, onlyIfEmpty: true)
         SCTWidgetLauncher.wakeHostAppInBackground(AppConstants.appBundleID) { ok, _ in
             completion(ok)
         }

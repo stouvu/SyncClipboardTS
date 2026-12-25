@@ -10,7 +10,7 @@
    - **文本 (`Text`)**：采用无 BOM UTF-8 计算 64 位大写 SHA-256。默认开启「超长文本 (>10240字) 直接内联不拆分 `.txt`」，同时完整兼容接收电脑端拆分上传的长文本 `.txt` 附件并自动还原为纯文本粘贴。
    - **图片 (`Image`)**：严格按照 SyncClipboard 协议校验文件字节 `transferDataHash = SHA256(bytes)` 与组合语义哈希 `hash = SHA256("文件名|transferDataHash")`。
    - **单文件 (`File`)**：支持流式上传与流式下载（控制大文件内存峰值），自动完成 SHA-256 校验，并支持从 iPadOS「文件」App 复制单文件自动上传或在 App 内选择文件发送。
-   - **多文件 / 文件夹 (`Group`)**：支持多选文件或文件夹自动打包 ZIP 归档上传，接收端落盘托管，并支持自定义**单次传输大小上限（1 ~ 200 MB）,失败重试次数（0 ~ 5次）与网络超时时间（ 15 ~ 300 秒 ）**。
+   - **多文件 / 文件夹 (`Group`)**：支持多选文件或文件夹自动打包 ZIP 归档上传，接收端落盘托管，并支持自定义**单次传输大小上限（1 ~ 200 MB，统一约束长文本附件、图片、单文件与文件组）、失败重试次数（0 ~ 5次）与网络超时时间（15 ~ 300 秒）**。
 
 2. **CopyLog 风格顶部全局文件弹窗 + 后台直出系统分享菜单**：
    - 收到远端文件或文件组时，可在任意应用或桌面正上方弹出磨砂玻璃交互卡片（原生适配 iPad 横竖屏旋转、支持上滑关闭及自定义自动收起时长）。
@@ -33,7 +33,7 @@
 
 6. **桌面小组件「伪开机自启」+ 交互看板**：
    - 将 **SyncClipboard 守护看板** 小组件添加到 iPad / iPhone 主屏幕后，每次设备重启解锁加载主屏幕时，系统 `chronod` 刷新小组件会自动探测主进程心跳；若未运行，通过 `FrontBoardServices` 在后台**无感静默唤醒主程序**（不跳前台、不打断操作）。
-   - 支持在小组件上一键触发**拉取远端**、**上传本机**与**唤醒守护**（iPadOS 17+ 原地无感执行，iPadOS 15/16 URL 联动兼容）。
+   - 支持在小组件上一键触发同步操作：iPadOS 17+ 原地无感执行**拉取远端**、**上传本机**与**唤醒守护**；iPadOS 15/16 通过 URL Scheme 联动触发**拉取远端**与**上传本机**（点击即自动拉起并唤醒主程序）。
    - 内置小组件刷新节流防限流与网络恢复即时探测机制（`NWPathMonitor`），避免断网期间重复刷新触发系统 `chronod` 冷却，断网重连后状态秒级同步至主屏幕小组件。
 
 7. **`ImmortalizerTS` 同源后台常驻保活**：
@@ -54,7 +54,8 @@
 
 - 为确保在 TrollStore `platform-application` + `no-sandbox` 权限模式下系统分享面板（`ShareSheet` / `CoreImage` / `MobileIcons`）稳定渲染图标而不发生图形上下文崩溃，主程序已补齐 `AGXDeviceUserClient`、`AGXGLContext`、`IOAccel*`、`IOSurfaceRootUserClient` 等 GPU / CoreImage 所需的 **IOKit UserClient 权限白名单**。
 - 已配置 `NSPhotoLibraryAddUsageDescription` 与 `UIViewServiceUsesNSXPCConnection`，支持在系统分享菜单中正常使用「存储图像」及跨进程文件分享扩展。
-- 已配置 `com.apple.bulletinboard.observer`，支持只读旁路监听全局通知以识别验证码；**隐私提示**：短信验证码属于敏感隐私内容，请务必在受信任的 HTTPS 加密连接下使用，切勿在开启「忽略自签名 HTTPS 证书校验」的情况下启用此功能。
+- 已配置 `com.apple.bulletinboard.observer`，支持只读旁路监听全局通知以识别验证码；**隐私提示**：短信验证码属于敏感隐私内容，请务必在受信任的 HTTPS 加密连接下使用，切勿在开启「忽略自签名 HTTPS 证书校验」的情况下启用此功能；此外，最近一次同步摘要（含识别到的验证码）会记录在同步日志并展示于主屏幕小组件中，请注意锁屏与屏幕隐私。
+- WebDAV 密码优先存储在系统 Keychain 中（若特定越狱/巨魔环境无法访问 Keychain，则自动降级为 AES-GCM 本地加密存储并限制文件访问权限），不会以明文写入 `config.json`。
 
 ---
 

@@ -14,6 +14,10 @@
 	<array>
 		<string>group.com.troll.syncclipboard</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>com.troll.syncclipboard</string>
+	</array>
 
 	<!-- 剪贴板后台读写与静默免弹窗校验 -->
 	<key>com.apple.Pasteboard.background-access</key>

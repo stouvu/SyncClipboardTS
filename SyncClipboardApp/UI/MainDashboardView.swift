@@ -125,6 +125,11 @@ private struct DashboardTabView: View {
         .onAppear {
             draftConfig = engine.config
         }
+        .onChange(of: engine.config.enableHistory) { newVal in
+            if draftConfig.enableHistory != newVal {
+                draftConfig.enableHistory = newVal
+            }
+        }
     }
 
     // MARK: - 1. 运行状态总览卡片
@@ -364,7 +369,8 @@ private struct DashboardTabView: View {
                 ActionButton(
                     title: engine.isUploadingFiles ? "正在打包/上传文件…" : "选择文件发送到电脑 (支持多选)",
                     icon: "doc.badge.arrow.up",
-                    tint: .indigo
+                    tint: .indigo,
+                    isDisabled: engine.isUploadingFiles
                 ) {
                     engine.updateConfig(draftConfig)
                     showFileImporter = true
@@ -395,23 +401,26 @@ private struct DashboardTabView: View {
 
                     CoordinateSliderRow(
                         title: "距左边缘 X",
-                        value: liveConfigBinding(\.indicatorOffsetX),
+                        value: indicatorPreviewBinding(\.indicatorOffsetX),
                         range: 2...600,
-                        unit: "pt"
+                        unit: "pt",
+                        onCommit: { engine.updateConfig(draftConfig) }
                     )
 
                     CoordinateSliderRow(
                         title: "距下边缘 Y",
-                        value: liveConfigBinding(\.indicatorOffsetY),
+                        value: indicatorPreviewBinding(\.indicatorOffsetY),
                         range: 2...600,
-                        unit: "pt"
+                        unit: "pt",
+                        onCommit: { engine.updateConfig(draftConfig) }
                     )
 
                     CoordinateSliderRow(
                         title: "绿点直径",
-                        value: liveConfigBinding(\.indicatorSize),
+                        value: indicatorPreviewBinding(\.indicatorSize),
                         range: 4...22,
-                        unit: "pt"
+                        unit: "pt",
+                        onCommit: { engine.updateConfig(draftConfig) }
                     )
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -423,7 +432,16 @@ private struct DashboardTabView: View {
                                 .font(.subheadline.monospacedDigit())
                                 .foregroundColor(.secondary)
                         }
-                        Slider(value: liveConfigBinding(\.indicatorMaxOpacity), in: 0.2...1.0, step: 0.05)
+                        Slider(
+                            value: indicatorPreviewBinding(\.indicatorMaxOpacity),
+                            in: 0.2...1.0,
+                            step: 0.05,
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    engine.updateConfig(draftConfig)
+                                }
+                            }
+                        )
                     }
 
                     Button {
@@ -802,7 +820,16 @@ private struct DashboardTabView: View {
                             .font(.subheadline.monospacedDigit())
                             .foregroundColor(.accentColor)
                     }
-                    Slider(value: liveConfigBinding(\.pollIntervalSeconds), in: 1.0...30.0, step: 0.5)
+                    Slider(
+                        value: $draftConfig.pollIntervalSeconds,
+                        in: 1.0...30.0,
+                        step: 0.5,
+                        onEditingChanged: { editing in
+                            if !editing {
+                                engine.updateConfig(draftConfig)
+                            }
+                        }
+                    )
                 }
 
                 Divider()
@@ -830,11 +857,15 @@ private struct DashboardTabView: View {
                             get: { Double(draftConfig.maxFileSizeMB) },
                             set: { newVal in
                                 draftConfig.maxFileSizeMB = max(1, min(200, Int(newVal)))
-                                engine.updateConfig(draftConfig)
                             }
                         ),
                         in: 1...200,
-                        step: 1
+                        step: 1,
+                        onEditingChanged: { editing in
+                            if !editing {
+                                engine.updateConfig(draftConfig)
+                            }
+                        }
                     )
                 }
 
@@ -864,11 +895,15 @@ private struct DashboardTabView: View {
                             get: { Double(draftConfig.timeoutSeconds) },
                             set: { newVal in
                                 draftConfig.timeoutSeconds = max(15, min(300, Int(newVal)))
-                                engine.updateConfig(draftConfig)
                             }
                         ),
                         in: 15...300,
-                        step: 5
+                        step: 5,
+                        onEditingChanged: { editing in
+                            if !editing {
+                                engine.updateConfig(draftConfig)
+                            }
+                        }
                     )
                 }
 
@@ -890,11 +925,15 @@ private struct DashboardTabView: View {
                                 get: { Double(draftConfig.notificationDurationSeconds) },
                                 set: { newVal in
                                     draftConfig.notificationDurationSeconds = max(0, min(30, Int(newVal)))
-                                    engine.updateConfig(draftConfig)
                                 }
                             ),
                             in: 0...30,
-                            step: 1
+                            step: 1,
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    engine.updateConfig(draftConfig)
+                                }
+                            }
                         )
                     }
                     Button {
@@ -923,11 +962,15 @@ private struct DashboardTabView: View {
                                 get: { Double(draftConfig.clampedMaxHistoryCount) },
                                 set: { newVal in
                                     draftConfig.maxHistoryCount = max(1, min(100, Int(newVal)))
-                                    engine.updateConfig(draftConfig)
                                 }
                             ),
                             in: 1...100,
-                            step: 1
+                            step: 1,
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    engine.updateConfig(draftConfig)
+                                }
+                            }
                         )
                     }
                     HStack {
@@ -1075,6 +1118,16 @@ private struct DashboardTabView: View {
         return .secondary
     }
 
+    private func indicatorPreviewBinding(_ keyPath: WritableKeyPath<SyncConfig, Double>) -> Binding<Double> {
+        Binding(
+            get: { draftConfig[keyPath: keyPath] },
+            set: { newVal in
+                draftConfig[keyPath: keyPath] = newVal
+                engine.previewIndicatorSettings(from: draftConfig)
+            }
+        )
+    }
+
     private func liveConfigBinding<T>(_ keyPath: WritableKeyPath<SyncConfig, T>) -> Binding<T> {
         Binding(
             get: { draftConfig[keyPath: keyPath] },
@@ -1169,6 +1222,7 @@ private struct ActionButton: View {
     let title: String
     let icon: String
     let tint: Color
+    var isDisabled: Bool = false
     let action: () -> Void
 
     var body: some View {
@@ -1180,10 +1234,11 @@ private struct ActionButton: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 11)
-            .background(tint.opacity(0.14))
-            .foregroundColor(tint)
+            .background(tint.opacity(isDisabled ? 0.08 : 0.14))
+            .foregroundColor(tint.opacity(isDisabled ? 0.55 : 1.0))
             .cornerRadius(10)
         }
+        .disabled(isDisabled)
     }
 }
 
@@ -1192,6 +1247,7 @@ private struct CoordinateSliderRow: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     let unit: String
+    var onCommit: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1202,6 +1258,7 @@ private struct CoordinateSliderRow: View {
                 HStack(spacing: 8) {
                     Button {
                         value = max(range.lowerBound, value - 1)
+                        onCommit()
                     } label: {
                         Image(systemName: "minus.circle.fill")
                             .foregroundColor(.secondary)
@@ -1214,6 +1271,7 @@ private struct CoordinateSliderRow: View {
 
                     Button {
                         value = min(range.upperBound, value + 1)
+                        onCommit()
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .foregroundColor(.secondary)
@@ -1221,7 +1279,16 @@ private struct CoordinateSliderRow: View {
                     .buttonStyle(.plain)
                 }
             }
-            Slider(value: $value, in: range, step: 1)
+            Slider(
+                value: $value,
+                in: range,
+                step: 1,
+                onEditingChanged: { editing in
+                    if !editing {
+                        onCommit()
+                    }
+                }
+            )
         }
     }
 }

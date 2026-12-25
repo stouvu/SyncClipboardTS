@@ -77,6 +77,47 @@ struct SyncConfig: Codable, Equatable {
     var otpCustomRegex: String = ""
     var otpCustomRegexOverrideBuiltin: Bool = false
 
+    enum CodingKeys: String, CodingKey {
+        case webDavURL
+        case username
+        case password
+        case allowInsecureSSL
+        case syncEnabled
+        case autoPull
+        case autoPush
+        case syncText
+        case syncImage
+        case syncSingleFile
+        case syncMultiFile
+        case maxFileSizeMB
+        case retryTimes
+        case timeoutSeconds
+        case pollIntervalSeconds
+        case notifyOnFileDownloaded
+        case notificationDurationSeconds
+        case enableHistory
+        case maxHistoryCount
+        case inlineLongText
+        case deletePreviousFilesOnPush
+        case preciseDelete
+        case enableSilentAudioBackup
+        case indicatorEnabled
+        case indicatorFollowOrientation
+        case indicatorOffsetX
+        case indicatorOffsetY
+        case indicatorSize
+        case indicatorMaxOpacity
+        case indicatorHideWhenLocked
+        case autoUploadOTP
+        case otpWriteLocalPasteboard
+        case otpShowTopBanner
+        case otpExcludePickupCodes
+        case otpFilterMode
+        case otpExcludedBundleIDs
+        case otpCustomRegex
+        case otpCustomRegexOverrideBuiltin
+    }
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -104,7 +145,8 @@ struct SyncConfig: Codable, Equatable {
         let rawTimeout = try c.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
         timeoutSeconds = max(15, min(300, rawTimeout))
 
-        pollIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .pollIntervalSeconds) ?? defaults.pollIntervalSeconds
+        let rawPoll = try c.decodeIfPresent(Double.self, forKey: .pollIntervalSeconds) ?? defaults.pollIntervalSeconds
+        pollIntervalSeconds = max(0.5, min(60.0, rawPoll))
 
         notifyOnFileDownloaded = try c.decodeIfPresent(Bool.self, forKey: .notifyOnFileDownloaded) ?? defaults.notifyOnFileDownloaded
         let rawDuration = try c.decodeIfPresent(Int.self, forKey: .notificationDurationSeconds) ?? defaults.notificationDurationSeconds
@@ -137,6 +179,54 @@ struct SyncConfig: Codable, Equatable {
         otpCustomRegexOverrideBuiltin = try c.decodeIfPresent(Bool.self, forKey: .otpCustomRegexOverrideBuiltin) ?? defaults.otpCustomRegexOverrideBuiltin
     }
 
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(webDavURL, forKey: .webDavURL)
+        try c.encode(username, forKey: .username)
+        // password 交由 CredentialStore（Keychain / 加密存储）单独持久化，绝不写入明文 config.json
+        try c.encode(allowInsecureSSL, forKey: .allowInsecureSSL)
+
+        try c.encode(syncEnabled, forKey: .syncEnabled)
+        try c.encode(autoPull, forKey: .autoPull)
+        try c.encode(autoPush, forKey: .autoPush)
+        try c.encode(syncText, forKey: .syncText)
+        try c.encode(syncImage, forKey: .syncImage)
+        try c.encode(syncSingleFile, forKey: .syncSingleFile)
+        try c.encode(syncMultiFile, forKey: .syncMultiFile)
+        try c.encode(maxFileSizeMB, forKey: .maxFileSizeMB)
+        try c.encode(retryTimes, forKey: .retryTimes)
+        try c.encode(timeoutSeconds, forKey: .timeoutSeconds)
+        try c.encode(pollIntervalSeconds, forKey: .pollIntervalSeconds)
+
+        try c.encode(notifyOnFileDownloaded, forKey: .notifyOnFileDownloaded)
+        try c.encode(notificationDurationSeconds, forKey: .notificationDurationSeconds)
+
+        try c.encode(enableHistory, forKey: .enableHistory)
+        try c.encode(maxHistoryCount, forKey: .maxHistoryCount)
+
+        try c.encode(inlineLongText, forKey: .inlineLongText)
+        try c.encode(deletePreviousFilesOnPush, forKey: .deletePreviousFilesOnPush)
+        try c.encode(preciseDelete, forKey: .preciseDelete)
+        try c.encode(enableSilentAudioBackup, forKey: .enableSilentAudioBackup)
+
+        try c.encode(indicatorEnabled, forKey: .indicatorEnabled)
+        try c.encode(indicatorFollowOrientation, forKey: .indicatorFollowOrientation)
+        try c.encode(indicatorOffsetX, forKey: .indicatorOffsetX)
+        try c.encode(indicatorOffsetY, forKey: .indicatorOffsetY)
+        try c.encode(indicatorSize, forKey: .indicatorSize)
+        try c.encode(indicatorMaxOpacity, forKey: .indicatorMaxOpacity)
+        try c.encode(indicatorHideWhenLocked, forKey: .indicatorHideWhenLocked)
+
+        try c.encode(autoUploadOTP, forKey: .autoUploadOTP)
+        try c.encode(otpWriteLocalPasteboard, forKey: .otpWriteLocalPasteboard)
+        try c.encode(otpShowTopBanner, forKey: .otpShowTopBanner)
+        try c.encode(otpExcludePickupCodes, forKey: .otpExcludePickupCodes)
+        try c.encode(otpFilterMode, forKey: .otpFilterMode)
+        try c.encode(otpExcludedBundleIDs, forKey: .otpExcludedBundleIDs)
+        try c.encode(otpCustomRegex, forKey: .otpCustomRegex)
+        try c.encode(otpCustomRegexOverrideBuiltin, forKey: .otpCustomRegexOverrideBuiltin)
+    }
+
     var clampedMaxHistoryCount: Int {
         max(1, min(AppConstants.maxAllowedHistoryCount, maxHistoryCount))
     }
@@ -166,8 +256,20 @@ struct SyncConfig: Codable, Equatable {
     static func load() -> SyncConfig {
         let url = SharedContainer.configFileURL
         guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(SyncConfig.self, from: data) else {
-            return SyncConfig()
+              var decoded = try? JSONDecoder().decode(SyncConfig.self, from: data) else {
+            var fallback = SyncConfig()
+            if let storedPassword = CredentialStore.loadPassword() {
+                fallback.password = storedPassword
+            }
+            return fallback
+        }
+
+        if !decoded.password.isEmpty {
+            // 兼容旧版明文配置：自动迁移密码至安全存储并清除 config.json 中的明文密码
+            CredentialStore.savePassword(decoded.password)
+            decoded.saveConfigJSONOnly()
+        } else if let storedPassword = CredentialStore.loadPassword() {
+            decoded.password = storedPassword
         }
         return decoded
     }
@@ -178,12 +280,18 @@ struct SyncConfig: Codable, Equatable {
         sanitized.maxFileSizeMB = max(1, min(200, sanitized.maxFileSizeMB))
         sanitized.retryTimes = max(0, min(5, sanitized.retryTimes))
         sanitized.timeoutSeconds = max(15, min(300, sanitized.timeoutSeconds))
+        sanitized.pollIntervalSeconds = max(0.5, min(60.0, sanitized.pollIntervalSeconds))
         sanitized.notificationDurationSeconds = max(0, min(30, sanitized.notificationDurationSeconds))
 
+        CredentialStore.savePassword(sanitized.password)
+        sanitized.saveConfigJSONOnly()
+    }
+
+    private func saveConfigJSONOnly() {
         let url = SharedContainer.configFileURL
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(sanitized) {
+        if let data = try? encoder.encode(self) {
             try? data.write(to: url, options: .atomic)
         }
     }
