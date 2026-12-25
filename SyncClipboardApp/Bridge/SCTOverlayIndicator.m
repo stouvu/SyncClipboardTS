@@ -349,6 +349,7 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
     dot.layer.shadowOffset = CGSizeZero;
     dot.layer.shadowRadius = 4.5;
     dot.layer.shadowOpacity = 0.75;
+    dot.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:dot.bounds].CGPath;
 
     // 直接挂在 overlayWindow 上，保证 dotView.superview 与 overlayWindow.bounds 完全同坐标系
     [win addSubview:dot];
@@ -493,8 +494,10 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
     center.y = MAX(r + 2.0, MIN(H - r - 2.0, center.y));
 
     void (^updateBlock)(void) = ^{
-        self.dotView.bounds = CGRectMake(0, 0, d, d);
+        CGRect dotBounds = CGRectMake(0, 0, d, d);
+        self.dotView.bounds = dotBounds;
         self.dotView.layer.cornerRadius = r;
+        self.dotView.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:dotBounds].CGPath;
         self.dotView.center = center;
     };
 

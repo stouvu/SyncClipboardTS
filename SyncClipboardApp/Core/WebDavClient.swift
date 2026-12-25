@@ -45,11 +45,18 @@ final class InsecureSessionDelegate: NSObject, URLSessionDelegate {
     }
 }
 
+enum RemoteProfileFetchResult {
+    case notModified
+    case modified(ProfileDto)
+}
+
 actor WebDavClient {
     private let baseURL: String
     private let authHeader: String?
     private let session: URLSession
     private var fileFolderEnsured = false
+    private var lastProfileETag: String?
+    private var lastProfileLastModified: String?
 
     init(config: SyncConfig) {
         self.baseURL = config.normalizedBaseURL
@@ -163,10 +170,24 @@ actor WebDavClient {
         }
     }
 
-    /// 拉取远端 SyncClipboard.json
-    func getProfileDto() async throws -> ProfileDto {
+    /// 清除条件轮询缓存（在发生拉取/校验失败或手动强制刷新时调用）
+    func resetProfileCache() {
+        lastProfileETag = nil
+        lastProfileLastModified = nil
+    }
+
+    /// 条件拉取远端 SyncClipboard.json（携带 If-None-Match / If-Modified-Since，命中 304 时零解析返回）
+    func fetchProfileDto(conditional: Bool) async throws -> RemoteProfileFetchResult {
         let jsonURL = try buildURL(segments: [AppConstants.remoteMetadataFileName])
-        let req = makeRequest(url: jsonURL, method: "GET")
+        var req = makeRequest(url: jsonURL, method: "GET")
+        if conditional {
+            if let etag = lastProfileETag, !etag.isEmpty {
+                req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            if let lastMod = lastProfileLastModified, !lastMod.isEmpty {
+                req.setValue(lastMod, forHTTPHeaderField: "If-Modified-Since")
+            }
+        }
         let (data, resp) = try await session.data(for: req)
 
         guard let http = resp as? HTTPURLResponse else {
@@ -175,22 +196,39 @@ actor WebDavClient {
         if http.statusCode == 401 {
             throw WebDavError.unauthorized
         }
+        if conditional && http.statusCode == 304 {
+            return .notModified
+        }
         if http.statusCode == 404 {
+            lastProfileETag = nil
+            lastProfileLastModified = nil
             // 对齐 SyncClipboard WebDavAdapter：远端尚无 SyncClipboard.json 时视为空文本 Profile
-            return ProfileDto(
+            return .modified(ProfileDto(
                 type: .text,
                 hash: CryptoHelper.sha256UpperHex(""),
                 text: "",
                 hasData: false
-            )
+            ))
         }
         guard (200...299).contains(http.statusCode) else {
             throw WebDavError.httpStatus(http.statusCode, "拉取 SyncClipboard.json 失败")
         }
+        lastProfileETag = http.value(forHTTPHeaderField: "ETag")
+        lastProfileLastModified = http.value(forHTTPHeaderField: "Last-Modified")
         if data.isEmpty {
-            return ProfileDto(type: .text, hash: CryptoHelper.sha256UpperHex(""), text: "", hasData: false)
+            return .modified(ProfileDto(type: .text, hash: CryptoHelper.sha256UpperHex(""), text: "", hasData: false))
         }
-        return try JSONDecoder().decode(ProfileDto.self, from: data)
+        return .modified(try JSONDecoder().decode(ProfileDto.self, from: data))
+    }
+
+    /// 拉取远端 SyncClipboard.json（强制获取完整 DTO）
+    func getProfileDto() async throws -> ProfileDto {
+        switch try await fetchProfileDto(conditional: false) {
+        case .modified(let dto):
+            return dto
+        case .notModified:
+            throw WebDavError.httpStatus(304, "服务端返回意外的 304 响应")
+        }
     }
 
     /// 推送 SyncClipboard.json
@@ -217,11 +255,15 @@ actor WebDavClient {
             guard (200...299).contains(retryHttp.statusCode) else {
                 throw WebDavError.httpStatus(retryHttp.statusCode, "上传 SyncClipboard.json 失败")
             }
+            lastProfileETag = retryHttp.value(forHTTPHeaderField: "ETag")
+            lastProfileLastModified = retryHttp.value(forHTTPHeaderField: "Last-Modified")
             return
         }
         guard (200...299).contains(http.statusCode) else {
             throw WebDavError.httpStatus(http.statusCode, "上传 SyncClipboard.json 失败")
         }
+        lastProfileETag = http.value(forHTTPHeaderField: "ETag")
+        lastProfileLastModified = http.value(forHTTPHeaderField: "Last-Modified")
     }
 
     /// 上传二进制附件到 /file/{fileName}

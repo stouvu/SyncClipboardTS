@@ -199,139 +199,16 @@ private struct DashboardTabView: View {
         }
     }
 
-    // MARK: - 1.5 实时拉取监控卡片
+    // MARK: - 1.5 实时拉取监控卡片（独立子视图订阅，彻底与整页 Dashboard 解耦）
 
     private var livePullMonitorCard: some View {
-        SectionCard(title: "实时拉取显示", icon: "antenna.radiowaves.left.and.right") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    if engine.isPullingNow {
-                        ProgressView()
-                            .scaleEffect(0.75)
-                    } else {
-                        Circle()
-                            .fill(livePullIndicatorColor)
-                            .frame(width: 8, height: 8)
-                    }
-
-                    Text(livePullHeaderText)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Spacer()
-
-                    if !engine.livePullHistory.isEmpty {
-                        Button("清空") {
-                            engine.clearLivePullHistory()
-                        }
-                        .font(.caption)
-                    }
-                }
-
-                if let latest = engine.latestPullRecord {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Text("#\(latest.sequence)")
-                                .font(.caption2.monospacedDigit().bold())
-                                .foregroundColor(.secondary)
-
-                            Text(latest.isManual ? "手动" : "自动")
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color(UIColor.tertiarySystemFill))
-                                .cornerRadius(4)
-
-                            Text(latest.outcome.rawValue)
-                                .font(.caption2.bold())
-                                .foregroundColor(livePullColor(for: latest.outcome))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(livePullColor(for: latest.outcome).opacity(0.14))
-                                .cornerRadius(5)
-
-                            Spacer()
-
-                            Text(Self.formatTime(latest.timestamp))
-                                .font(.caption.monospacedDigit())
-                                .foregroundColor(.secondary)
-                        }
-
-                        if latest.outcome == .error, let errMsg = latest.errorMessage, !errMsg.isEmpty {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "xmark.octagon.fill")
-                                    .foregroundColor(.red)
-                                    .font(.caption)
-                                    .padding(.top, 2)
-                                Text(errMsg)
-                                    .font(.caption)
-                                    .foregroundColor(.red)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.red.opacity(0.10))
-                            .cornerRadius(8)
-                        } else {
-                            Text(latest.contentSummary)
-                                .font(.footnote.weight(.medium))
-                                .lineLimit(2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                            if let detail = latest.detail, !detail.isEmpty {
-                                Text(detail)
-                                    .font(.caption2.monospaced())
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(UIColor.secondarySystemBackground))
-                    .cornerRadius(10)
-
-                    let olderRecords = Array(engine.livePullHistory.dropFirst().prefix(5))
-                    if !olderRecords.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(olderRecords) { item in
-                                HStack(alignment: .top, spacing: 6) {
-                                    Text(Self.formatTime(item.timestamp))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundColor(.secondary)
-
-                                    Text(item.outcome.rawValue)
-                                        .font(.caption2.bold())
-                                        .foregroundColor(livePullColor(for: item.outcome))
-                                        .frame(width: 52, alignment: .leading)
-
-                                    if item.outcome == .error, let err = item.errorMessage, !err.isEmpty {
-                                        Text(err)
-                                            .font(.caption2)
-                                            .foregroundColor(.red)
-                                            .lineLimit(2)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    } else {
-                                        Text(item.contentSummary)
-                                            .font(.caption2)
-                                            .foregroundColor(.primary.opacity(0.85))
-                                            .lineLimit(1)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.top, 2)
-                    }
-                } else {
-                    Text("等待下一次拉取…（每次轮询或手动拉取都会实时更新）")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.vertical, 4)
-                }
-            }
-        }
+        LivePullMonitorCard(
+            isConfigured: engine.config.isConfigured,
+            syncEnabled: engine.config.syncEnabled,
+            autoPull: engine.config.autoPull,
+            pollIntervalSeconds: engine.config.pollIntervalSeconds,
+            onClear: { engine.clearLivePullHistory() }
+        )
     }
 
     // MARK: - 2. 快捷操作卡片
@@ -1080,36 +957,6 @@ private struct DashboardTabView: View {
         }
     }
 
-    private var livePullIndicatorColor: Color {
-        if let latest = engine.latestPullRecord {
-            return livePullColor(for: latest.outcome)
-        }
-        return (engine.config.isConfigured && engine.config.syncEnabled && engine.config.autoPull) ? .blue : .gray
-    }
-
-    private var livePullHeaderText: String {
-        if engine.isPullingNow {
-            return "正在请求远端…"
-        }
-        if !engine.config.isConfigured {
-            return "未配置 WebDAV 地址"
-        }
-        if !engine.config.syncEnabled || !engine.config.autoPull {
-            return "自动轮询已暂停（可点击手动拉取）"
-        }
-        return String(format: "每 %.1f 秒自动轮询", engine.config.pollIntervalSeconds)
-    }
-
-    private func livePullColor(for outcome: LivePullOutcome) -> Color {
-        switch outcome {
-        case .updated: return .green
-        case .unchanged: return .blue
-        case .empty: return .secondary
-        case .skipped: return .orange
-        case .error: return .red
-        }
-    }
-
     private func logColor(for direction: String) -> Color {
         if direction.contains("验证码") { return .teal }
         if direction.contains("上传") { return .green }
@@ -1168,6 +1015,196 @@ private struct DashboardTabView: View {
 }
 
 // MARK: - 子组件
+
+private struct LivePullMonitorCard: View {
+    @ObservedObject private var monitor = LivePullMonitorStore.shared
+
+    let isConfigured: Bool
+    let syncEnabled: Bool
+    let autoPull: Bool
+    let pollIntervalSeconds: Double
+    let onClear: () -> Void
+
+    var body: some View {
+        SectionCard(title: "实时拉取显示", icon: "antenna.radiowaves.left.and.right") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(monitor.isPullingNow ? Color.accentColor : indicatorColor)
+                        .frame(width: 8, height: 8)
+                        .overlay(
+                            Circle()
+                                .stroke(Color.accentColor.opacity(monitor.isPullingNow ? 0.35 : 0.0), lineWidth: 3)
+                        )
+
+                    Text(headerText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Spacer()
+
+                    if !monitor.livePullHistory.isEmpty {
+                        Button("清空", action: onClear)
+                            .font(.caption)
+                    }
+                }
+
+                if let latest = monitor.latestPullRecord {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text("#\(latest.sequence)")
+                                .font(.caption2.monospacedDigit().bold())
+                                .foregroundColor(.secondary)
+
+                            Text(latest.isManual ? "手动" : "自动")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(UIColor.tertiarySystemFill))
+                                .cornerRadius(4)
+
+                            Text(latest.outcome.rawValue)
+                                .font(.caption2.bold())
+                                .foregroundColor(outcomeColor(for: latest.outcome))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(outcomeColor(for: latest.outcome).opacity(0.14))
+                                .cornerRadius(5)
+
+                            if latest.repeatCount > 1 {
+                                Text("×\(latest.repeatCount)")
+                                    .font(.caption2.monospacedDigit().weight(.medium))
+                                    .foregroundColor(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color(UIColor.tertiarySystemFill))
+                                    .cornerRadius(4)
+                            }
+
+                            Spacer()
+
+                            Text(Self.formatTime(latest.timestamp))
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+
+                        if latest.outcome == .error, let errMsg = latest.errorMessage, !errMsg.isEmpty {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "xmark.octagon.fill")
+                                    .foregroundColor(.red)
+                                    .font(.caption)
+                                    .padding(.top, 2)
+                                Text(errMsg)
+                                    .font(.caption)
+                                    .foregroundColor(.red)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.10))
+                            .cornerRadius(8)
+                        } else {
+                            Text(latest.contentSummary)
+                                .font(.footnote.weight(.medium))
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if let detail = latest.detail, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(UIColor.secondarySystemBackground))
+                    .cornerRadius(10)
+
+                    let olderRecords = Array(monitor.livePullHistory.dropFirst().prefix(5))
+                    if !olderRecords.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(olderRecords) { item in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text(Self.formatTime(item.timestamp))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.secondary)
+
+                                    Text(item.repeatCount > 1 ? "\(item.outcome.rawValue)×\(item.repeatCount)" : item.outcome.rawValue)
+                                        .font(.caption2.bold())
+                                        .foregroundColor(outcomeColor(for: item.outcome))
+                                        .frame(minWidth: 52, alignment: .leading)
+
+                                    if item.outcome == .error, let err = item.errorMessage, !err.isEmpty {
+                                        Text(err)
+                                            .font(.caption2)
+                                            .foregroundColor(.red)
+                                            .lineLimit(2)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    } else {
+                                        Text(item.contentSummary)
+                                            .font(.caption2)
+                                            .foregroundColor(.primary.opacity(0.85))
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                } else {
+                    Text("等待下一次拉取…（前台实时更新，后台静默省电）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private var indicatorColor: Color {
+        if let latest = monitor.latestPullRecord {
+            return outcomeColor(for: latest.outcome)
+        }
+        return (isConfigured && syncEnabled && autoPull) ? .blue : .gray
+    }
+
+    private var headerText: String {
+        if monitor.isPullingNow {
+            return "正在请求远端…"
+        }
+        if !isConfigured {
+            return "未配置 WebDAV 地址"
+        }
+        if !syncEnabled || !autoPull {
+            return "自动轮询已暂停（可点击手动拉取）"
+        }
+        return String(format: "每 %.1f 秒自动轮询", pollIntervalSeconds)
+    }
+
+    private func outcomeColor(for outcome: LivePullOutcome) -> Color {
+        switch outcome {
+        case .updated: return .green
+        case .unchanged: return .blue
+        case .empty: return .secondary
+        case .skipped: return .orange
+        case .error: return .red
+        }
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+
+    private static func formatTime(_ ts: TimeInterval) -> String {
+        timeFormatter.string(from: Date(timeIntervalSince1970: ts))
+    }
+}
 
 private struct SectionCard<Content: View>: View {
     let title: String

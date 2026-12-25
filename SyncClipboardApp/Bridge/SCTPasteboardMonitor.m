@@ -101,9 +101,9 @@ static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
         }
     );
 
-    // 2. 低频轻量检查整数 changeCount（不读取数据内容，仅防极少数不发广播的系统复制场景）
+    // 2. 低频轻量兜底检查整数 changeCount（主路径已有 Darwin 广播毫秒级触发，10 秒轮询 + 2 秒容差大幅减少主线程唤醒）
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, (uint64_t)(0.5 * NSEC_PER_SEC));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), 10 * NSEC_PER_SEC, (uint64_t)(2.0 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(timer, ^{
         [weakSelf checkPasteboardIfNeeded];
     });

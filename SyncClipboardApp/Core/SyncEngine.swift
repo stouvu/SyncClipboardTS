@@ -14,7 +14,7 @@ enum LivePullOutcome: String, Equatable {
 }
 
 struct LivePullRecord: Identifiable, Equatable {
-    let id: UUID = UUID()
+    let id: UUID
     let sequence: Int
     let timestamp: TimeInterval
     let isManual: Bool
@@ -22,6 +22,152 @@ struct LivePullRecord: Identifiable, Equatable {
     let contentSummary: String
     let detail: String?
     let errorMessage: String?
+    let repeatCount: Int
+
+    init(
+        id: UUID = UUID(),
+        sequence: Int,
+        timestamp: TimeInterval,
+        isManual: Bool,
+        outcome: LivePullOutcome,
+        contentSummary: String,
+        detail: String?,
+        errorMessage: String?,
+        repeatCount: Int = 1
+    ) {
+        self.id = id
+        self.sequence = sequence
+        self.timestamp = timestamp
+        self.isManual = isManual
+        self.outcome = outcome
+        self.contentSummary = contentSummary
+        self.detail = detail
+        self.errorMessage = errorMessage
+        self.repeatCount = repeatCount
+    }
+}
+
+/// 独立承载「实时拉取显示」卡片状态：
+/// 1. 与 SyncEngine 解耦，避免每轮轮询触发整页 DashboardTabView 重绘；
+/// 2. App 处于后台时仅更新内存缓存、零 @Published 广播，回到前台时一次性刷入 UI；
+/// 3. 连续相同的自动无变化/空剪贴板轮询原地复用 UUID 合并计数，避免 ForEach 频繁销毁重建节点。
+@MainActor
+final class LivePullMonitorStore: ObservableObject {
+    static let shared = LivePullMonitorStore()
+
+    @Published private(set) var isPullingNow: Bool = false
+    @Published private(set) var latestPullRecord: LivePullRecord?
+    @Published private(set) var livePullHistory: [LivePullRecord] = []
+
+    private var pendingLatestRecord: LivePullRecord?
+    private var pendingHistory: [LivePullRecord] = []
+    private var hasPendingChanges: Bool = false
+    private var isAppActive: Bool
+
+    private init() {
+        self.isAppActive = (UIApplication.shared.applicationState == .active)
+    }
+
+    func setAppActive(_ active: Bool) {
+        guard isAppActive != active else { return }
+        isAppActive = active
+        if active {
+            flushPendingToUI()
+        } else if isPullingNow {
+            isPullingNow = false
+        }
+    }
+
+    func setPulling(_ pulling: Bool) {
+        guard isAppActive else { return }
+        if isPullingNow != pulling {
+            isPullingNow = pulling
+        }
+    }
+
+    func record(
+        sequence: Int,
+        manual: Bool,
+        outcome: LivePullOutcome,
+        summary: String,
+        detail: String?,
+        errorMessage: String?
+    ) {
+        let now = Date().timeIntervalSince1970
+        var history = hasPendingChanges ? pendingHistory : livePullHistory
+
+        if !manual,
+           (outcome == .unchanged || outcome == .empty),
+           let first = history.first,
+           !first.isManual,
+           first.outcome == outcome,
+           first.contentSummary == summary,
+           first.detail == detail {
+            let merged = LivePullRecord(
+                id: first.id,
+                sequence: sequence,
+                timestamp: now,
+                isManual: false,
+                outcome: outcome,
+                contentSummary: summary,
+                detail: detail,
+                errorMessage: nil,
+                repeatCount: first.repeatCount + 1
+            )
+            history[0] = merged
+            commit(latest: merged, history: history)
+            return
+        }
+
+        let record = LivePullRecord(
+            sequence: sequence,
+            timestamp: now,
+            isManual: manual,
+            outcome: outcome,
+            contentSummary: summary,
+            detail: detail,
+            errorMessage: errorMessage,
+            repeatCount: 1
+        )
+        history.insert(record, at: 0)
+        if history.count > 20 {
+            history.removeLast(history.count - 20)
+        }
+        commit(latest: record, history: history)
+    }
+
+    func clear() {
+        pendingLatestRecord = nil
+        pendingHistory.removeAll()
+        hasPendingChanges = false
+        latestPullRecord = nil
+        livePullHistory.removeAll()
+    }
+
+    private func commit(latest: LivePullRecord, history: [LivePullRecord]) {
+        if isAppActive {
+            pendingLatestRecord = nil
+            pendingHistory.removeAll()
+            hasPendingChanges = false
+            latestPullRecord = latest
+            livePullHistory = history
+        } else {
+            pendingLatestRecord = latest
+            pendingHistory = history
+            hasPendingChanges = true
+        }
+    }
+
+    private func flushPendingToUI() {
+        guard hasPendingChanges else { return }
+        let latest = pendingLatestRecord
+        let history = pendingHistory
+        pendingLatestRecord = nil
+        pendingHistory.removeAll()
+        hasPendingChanges = false
+        latestPullRecord = latest
+        livePullHistory = history
+    }
 }
 
 private struct PullSupersededError: Error {}
@@ -64,10 +210,7 @@ final class SyncEngine: ObservableObject {
     @Published var config: SyncConfig
     @Published private(set) var status: RuntimeStatusSnapshot
     @Published private(set) var isTestingConnection: Bool = false
-    @Published private(set) var isPullingNow: Bool = false
     @Published private(set) var isUploadingFiles: Bool = false
-    @Published private(set) var latestPullRecord: LivePullRecord?
-    @Published private(set) var livePullHistory: [LivePullRecord] = []
     @Published private(set) var bulletinConnectionState: SCTBulletinConnectionState = .stopped
     @Published private(set) var bulletinStatusDetail: String = "未开启"
     @Published private(set) var lastCapturedOTPCode: String?
@@ -79,8 +222,15 @@ final class SyncEngine: ObservableObject {
     private let syncGate = SyncOperationGate()
     private var pollTask: Task<Void, Never>?
     private var heartbeatTimer: Timer?
+    private let statusIOQueue = DispatchQueue(label: "com.troll.syncclipboard.status.io", qos: .utility)
     private var pullSequenceCounter: Int = 0
     private var syncGeneration: UInt64 = 0
+    private var consecutivePollFailureCount: Int = 0
+    private var canUseConditionalPoll: Bool = false
+    private var lastRemoteOutcomeIsEmpty: Bool = false
+    private var lastRemoteIdentityForSummary: String = ""
+    private var lastRemoteSummary: String = "远端内容无变化"
+    private var lastRemoteHashDetail: String?
     private var recentBulletinIDs: [(id: String, time: TimeInterval)] = []
     private var recentOTPCodes: [(code: String, time: TimeInterval)] = []
     private var pathMonitor: NWPathMonitor?
@@ -116,6 +266,7 @@ final class SyncEngine: ObservableObject {
     }
 
     func start() {
+        LivePullMonitorStore.shared.setAppActive(UIApplication.shared.applicationState == .active)
         clearAllShareStagingDirs()
         applyRuntimeSettings()
         HistoryStore.shared.enforceMaxCount(config.clampedMaxHistoryCount)
@@ -154,6 +305,9 @@ final class SyncEngine: ObservableObject {
         // 仅当 WebDAV 连接参数实际变更时重建客户端，避免微调界面/绿点滑块中断正在进行的同步
         if webDavChanged {
             self.webDavClient = WebDavClient(config: sanitized)
+            self.canUseConditionalPoll = false
+            self.consecutivePollFailureCount = 0
+            self.lastRemoteIdentityForSummary = ""
         }
 
         applyRuntimeSettings()
@@ -231,6 +385,7 @@ final class SyncEngine: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                LivePullMonitorStore.shared.setAppActive(true)
                 self?.consumePendingShareIfNeeded()
             }
         }
@@ -241,9 +396,20 @@ final class SyncEngine: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                LivePullMonitorStore.shared.setAppActive(false)
                 guard let self = self, self.needsForegroundExitWidgetRefresh else { return }
                 self.needsForegroundExitWidgetRefresh = false
                 WidgetCenter.shared.reloadTimelines(ofKind: AppConstants.widgetKind)
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                LivePullMonitorStore.shared.setAppActive(false)
             }
         }
     }
@@ -257,6 +423,7 @@ final class SyncEngine: ObservableObject {
                 if path.status == .satisfied {
                     if self.wasNetworkUnavailable {
                         self.wasNetworkUnavailable = false
+                        self.consecutivePollFailureCount = 0
                         if self.config.isConfigured && self.config.syncEnabled && self.config.autoPull {
                             try? await Task.sleep(nanoseconds: 200_000_000)
                             await self.pullFromRemoteNow(manual: false)
@@ -279,16 +446,20 @@ final class SyncEngine: ObservableObject {
         status.lastHeartbeat = Date().timeIntervalSince1970
         persistStatus(reloadWidget: true)
 
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+        // 每 8 秒写入心跳（远小于 20 秒超时阈值）并允许 2 秒系统合并唤醒；磁盘序列化与原子写移出主线程
+        let timer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
-                // 仅构造本地值副本写入磁盘供小组件探测，不修改 @Published status 避免每 5 秒触发全界面重绘
                 var snapshot = self.status
                 snapshot.pid = getpid()
                 snapshot.lastHeartbeat = Date().timeIntervalSince1970
-                snapshot.save()
+                self.statusIOQueue.async {
+                    snapshot.save()
+                }
             }
         }
+        timer.tolerance = 2.0
+        heartbeatTimer = timer
     }
 
     func enableHistoryFromUI() {
@@ -844,6 +1015,7 @@ final class SyncEngine: ObservableObject {
     func restartPollingLoop() {
         pollTask?.cancel()
         pollTask = nil
+        consecutivePollFailureCount = 0
 
         guard config.isConfigured, config.syncEnabled, config.autoPull else {
             return
@@ -852,11 +1024,21 @@ final class SyncEngine: ObservableObject {
         let interval = max(0.5, config.pollIntervalSeconds)
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.pullFromRemoteNow(manual: false)
-                let ns = UInt64(interval * 1_000_000_000)
+                guard let self = self else { break }
+                await self.pullFromRemoteNow(manual: false)
+                let delaySeconds = self.nextPollDelaySeconds(baseInterval: interval)
+                let ns = UInt64(delaySeconds * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: ns)
             }
         }
+    }
+
+    private func nextPollDelaySeconds(baseInterval: Double) -> Double {
+        guard consecutivePollFailureCount > 0 else {
+            return baseInterval
+        }
+        let backoff = 2.5 * pow(2.0, Double(consecutivePollFailureCount - 1))
+        return min(30.0, max(baseInterval, backoff))
     }
 
     func pullFromRemoteNow(manual: Bool = true) async {
@@ -870,31 +1052,57 @@ final class SyncEngine: ObservableObject {
         }
 
         if manual {
+            consecutivePollFailureCount = 0
             await syncGate.acquire()
         } else {
             guard syncGate.tryAcquire() else { return }
         }
-        isPullingNow = true
+        LivePullMonitorStore.shared.setPulling(true)
         let pullGen = syncGeneration
         let client = self.webDavClient
+        let useConditional = !manual && canUseConditionalPoll
         defer {
-            isPullingNow = false
+            LivePullMonitorStore.shared.setPulling(false)
             syncGate.release()
         }
 
         do {
-            let dto = try await client.getProfileDto()
+            let fetchResult = try await client.fetchProfileDto(conditional: useConditional)
             if syncGeneration != pullGen {
                 return
             }
+
+            let dto: ProfileDto
+            switch fetchResult {
+            case .notModified:
+                consecutivePollFailureCount = 0
+                recoverConnectionStateIfNeeded(reloadWidget: true)
+                recordLivePull(
+                    manual: false,
+                    outcome: lastRemoteOutcomeIsEmpty ? .empty : .unchanged,
+                    summary: lastRemoteSummary,
+                    detail: lastRemoteHashDetail,
+                    errorMessage: nil
+                )
+                return
+            case .modified(let fetchedDto):
+                dto = fetchedDto
+            }
+
             // 空剪贴板忽略
             if dto.type == .text && dto.text.isEmpty && !dto.hasData {
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = true
+                lastRemoteIdentityForSummary = ""
+                lastRemoteSummary = "远端剪贴板为空"
+                lastRemoteHashDetail = "SyncClipboard.json 无有效内容"
                 recoverConnectionStateIfNeeded(reloadWidget: false)
                 recordLivePull(
                     manual: manual,
                     outcome: .empty,
-                    summary: "远端剪贴板为空",
-                    detail: "SyncClipboard.json 无有效内容",
+                    summary: lastRemoteSummary,
+                    detail: lastRemoteHashDetail,
                     errorMessage: nil
                 )
                 return
@@ -902,12 +1110,20 @@ final class SyncEngine: ObservableObject {
 
             let remoteIdentity = dto.identityKey
             if !manual && remoteIdentity == lastSyncedIdentityKey {
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = false
+                if lastRemoteIdentityForSummary != remoteIdentity {
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = Self.hashShortDetail(dto.hash)
+                }
                 recoverConnectionStateIfNeeded(reloadWidget: true)
                 recordLivePull(
                     manual: manual,
                     outcome: .unchanged,
-                    summary: Self.describeRemoteDto(dto),
-                    detail: Self.hashShortDetail(dto.hash),
+                    summary: lastRemoteSummary,
+                    detail: lastRemoteHashDetail,
                     errorMessage: nil
                 )
                 return
@@ -916,12 +1132,18 @@ final class SyncEngine: ObservableObject {
             // 检查是否已与当前本机剪贴板内容相同（避免应用首次启动时把已有内容重复刷写）
             if !manual && isAlreadyMatchingLocalPasteboard(dto) {
                 lastSyncedIdentityKey = remoteIdentity
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = false
+                lastRemoteIdentityForSummary = remoteIdentity
+                lastRemoteSummary = Self.describeRemoteDto(dto)
+                lastRemoteHashDetail = Self.hashShortDetail(dto.hash)
                 recoverConnectionStateIfNeeded(reloadWidget: true)
                 recordLivePull(
                     manual: manual,
                     outcome: .unchanged,
-                    summary: Self.describeRemoteDto(dto),
-                    detail: "与本机剪贴板一致 · \(Self.hashShortDetail(dto.hash) ?? "")",
+                    summary: lastRemoteSummary,
+                    detail: "与本机剪贴板一致 · \(lastRemoteHashDetail ?? "")",
                     errorMessage: nil
                 )
                 return
@@ -929,23 +1151,35 @@ final class SyncEngine: ObservableObject {
 
             if dto.type == .text {
                 guard config.syncText || manual else {
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = "已关闭文本自动同步"
                     recoverConnectionStateIfNeeded(reloadWidget: false)
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
-                        detail: "已关闭文本自动同步",
+                        summary: lastRemoteSummary,
+                        detail: lastRemoteHashDetail,
                         errorMessage: nil
                     )
                     return
                 }
                 if dto.hasData, let remoteSize = dto.size, remoteSize > config.maxFileSizeBytes {
                     lastSyncedIdentityKey = remoteIdentity
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
                     let msg = "长文本附件超出上限 (\(CryptoHelper.formatByteSize(remoteSize)) > \(config.maxFileSizeMB) MB)"
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = msg
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
+                        summary: lastRemoteSummary,
                         detail: msg,
                         errorMessage: nil
                     )
@@ -953,6 +1187,12 @@ final class SyncEngine: ObservableObject {
                     return
                 }
                 let applied = try await applyRemoteTextProfile(dto, remoteIdentity: remoteIdentity, pullGen: pullGen, client: client)
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = false
+                lastRemoteIdentityForSummary = remoteIdentity
+                lastRemoteSummary = applied.summary
+                lastRemoteHashDetail = Self.hashShortDetail(applied.hash)
                 recordLivePull(
                     manual: manual,
                     outcome: .updated,
@@ -962,23 +1202,35 @@ final class SyncEngine: ObservableObject {
                 )
             } else if dto.effectiveIsImage {
                 guard config.syncImage || manual else {
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = "已关闭图片自动同步"
                     recoverConnectionStateIfNeeded(reloadWidget: false)
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
-                        detail: "已关闭图片自动同步",
+                        summary: lastRemoteSummary,
+                        detail: lastRemoteHashDetail,
                         errorMessage: nil
                     )
                     return
                 }
                 if let remoteSize = dto.size, remoteSize > config.maxFileSizeBytes {
                     lastSyncedIdentityKey = remoteIdentity
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
                     let msg = "图片超出上限 (\(CryptoHelper.formatByteSize(remoteSize)) > \(config.maxFileSizeMB) MB)"
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = msg
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
+                        summary: lastRemoteSummary,
                         detail: msg,
                         errorMessage: nil
                     )
@@ -986,6 +1238,12 @@ final class SyncEngine: ObservableObject {
                     return
                 }
                 let applied = try await applyRemoteImageProfile(dto, remoteIdentity: remoteIdentity, pullGen: pullGen, client: client)
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = false
+                lastRemoteIdentityForSummary = remoteIdentity
+                lastRemoteSummary = applied.summary
+                lastRemoteHashDetail = Self.hashShortDetail(applied.hash)
                 recordLivePull(
                     manual: manual,
                     outcome: .updated,
@@ -995,23 +1253,35 @@ final class SyncEngine: ObservableObject {
                 )
             } else if dto.type == .file {
                 guard config.syncSingleFile || manual else {
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = "已关闭单文件自动同步"
                     recoverConnectionStateIfNeeded(reloadWidget: false)
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
-                        detail: "已关闭单文件自动同步",
+                        summary: lastRemoteSummary,
+                        detail: lastRemoteHashDetail,
                         errorMessage: nil
                     )
                     return
                 }
                 if let remoteSize = dto.size, remoteSize > config.maxFileSizeBytes {
                     lastSyncedIdentityKey = remoteIdentity
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
                     let msg = "文件超出上限 (\(CryptoHelper.formatByteSize(remoteSize)) > \(config.maxFileSizeMB) MB)"
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = msg
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
+                        summary: lastRemoteSummary,
                         detail: msg,
                         errorMessage: nil
                     )
@@ -1019,6 +1289,12 @@ final class SyncEngine: ObservableObject {
                     return
                 }
                 let applied = try await applyRemoteFileProfile(dto, remoteIdentity: remoteIdentity, manual: manual, pullGen: pullGen, client: client)
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = false
+                lastRemoteIdentityForSummary = remoteIdentity
+                lastRemoteSummary = applied.summary
+                lastRemoteHashDetail = Self.hashShortDetail(applied.hash)
                 recordLivePull(
                     manual: manual,
                     outcome: .updated,
@@ -1028,23 +1304,35 @@ final class SyncEngine: ObservableObject {
                 )
             } else if dto.type == .group {
                 guard config.syncMultiFile || manual else {
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = "已关闭多文件自动同步"
                     recoverConnectionStateIfNeeded(reloadWidget: false)
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
-                        detail: "已关闭多文件自动同步",
+                        summary: lastRemoteSummary,
+                        detail: lastRemoteHashDetail,
                         errorMessage: nil
                     )
                     return
                 }
                 if let remoteSize = dto.size, remoteSize > config.maxFileSizeBytes {
                     lastSyncedIdentityKey = remoteIdentity
+                    consecutivePollFailureCount = 0
+                    canUseConditionalPoll = true
+                    lastRemoteOutcomeIsEmpty = false
                     let msg = "文件组超出上限 (\(CryptoHelper.formatByteSize(remoteSize)) > \(config.maxFileSizeMB) MB)"
+                    lastRemoteIdentityForSummary = remoteIdentity
+                    lastRemoteSummary = Self.describeRemoteDto(dto)
+                    lastRemoteHashDetail = msg
                     recordLivePull(
                         manual: manual,
                         outcome: .skipped,
-                        summary: Self.describeRemoteDto(dto),
+                        summary: lastRemoteSummary,
                         detail: msg,
                         errorMessage: nil
                     )
@@ -1052,6 +1340,12 @@ final class SyncEngine: ObservableObject {
                     return
                 }
                 let applied = try await applyRemoteGroupProfile(dto, remoteIdentity: remoteIdentity, manual: manual, pullGen: pullGen, client: client)
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = false
+                lastRemoteIdentityForSummary = remoteIdentity
+                lastRemoteSummary = applied.summary
+                lastRemoteHashDetail = Self.hashShortDetail(applied.hash)
                 recordLivePull(
                     manual: manual,
                     outcome: .updated,
@@ -1061,8 +1355,14 @@ final class SyncEngine: ObservableObject {
                 )
             } else {
                 lastSyncedIdentityKey = remoteIdentity
+                consecutivePollFailureCount = 0
+                canUseConditionalPoll = true
+                lastRemoteOutcomeIsEmpty = false
                 recoverConnectionStateIfNeeded(reloadWidget: false)
                 let skippedSummary = "远端为未知类型 \(dto.type.rawValue) (\(dto.text))"
+                lastRemoteIdentityForSummary = remoteIdentity
+                lastRemoteSummary = skippedSummary
+                lastRemoteHashDetail = "不支持的同步类型"
                 recordLivePull(
                     manual: manual,
                     outcome: .skipped,
@@ -1075,6 +1375,10 @@ final class SyncEngine: ObservableObject {
             // 下载期间本机已触发新上传，静默放弃旧拉取结果，避免覆盖用户刚复制的内容
             return
         } catch {
+            consecutivePollFailureCount = min(consecutivePollFailureCount + 1, 6)
+            canUseConditionalPoll = false
+            await client.resetProfileCache()
+
             let errText = error.localizedDescription
             recordLivePull(
                 manual: manual,
@@ -2102,8 +2406,7 @@ final class SyncEngine: ObservableObject {
     }
 
     func clearLivePullHistory() {
-        livePullHistory.removeAll()
-        latestPullRecord = nil
+        LivePullMonitorStore.shared.clear()
     }
 
     private func recoverConnectionStateIfNeeded(reloadWidget: Bool) {
@@ -2125,20 +2428,14 @@ final class SyncEngine: ObservableObject {
         errorMessage: String?
     ) {
         pullSequenceCounter += 1
-        let record = LivePullRecord(
+        LivePullMonitorStore.shared.record(
             sequence: pullSequenceCounter,
-            timestamp: Date().timeIntervalSince1970,
-            isManual: manual,
+            manual: manual,
             outcome: outcome,
-            contentSummary: summary,
+            summary: summary,
             detail: detail,
             errorMessage: errorMessage
         )
-        latestPullRecord = record
-        livePullHistory.insert(record, at: 0)
-        if livePullHistory.count > 20 {
-            livePullHistory = Array(livePullHistory.prefix(20))
-        }
     }
 
     private static func symbolName(forFileName name: String, isGroup: Bool) -> String {
@@ -2209,6 +2506,12 @@ final class SyncEngine: ObservableObject {
         status.lastErrorMessage = nil
         if isUpload {
             status.totalPushedCount += 1
+            consecutivePollFailureCount = 0
+            canUseConditionalPoll = true
+            lastRemoteOutcomeIsEmpty = false
+            lastRemoteIdentityForSummary = lastSyncedIdentityKey
+            lastRemoteSummary = summary
+            lastRemoteHashDetail = Self.hashShortDetail(hash)
         } else {
             status.totalPulledCount += 1
         }
@@ -2255,7 +2558,10 @@ final class SyncEngine: ObservableObject {
     private func persistStatus(reloadWidget: Bool) {
         status.pid = getpid()
         status.lastHeartbeat = Date().timeIntervalSince1970
-        status.save()
+        let snapshot = status
+        statusIOQueue.async {
+            snapshot.save()
+        }
         if reloadWidget {
             let widgetSig = "\(status.connectionState)|\(status.lastContentSummary)|\(Int(status.lastSyncTime ?? 0))"
             if widgetSig != lastWidgetReloadSignature {
@@ -2267,11 +2573,12 @@ final class SyncEngine: ObservableObject {
     }
 
     private static func makeSummary(fromText text: String) -> String {
-        let cleaned = text
+        let head = String(text.prefix(256))
+        let cleaned = head
             .replacingOccurrences(of: "\r\n", with: " ↵ ")
             .replacingOccurrences(of: "\n", with: " ↵ ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.count <= 48 {
+        if cleaned.count <= 48 && head.utf8.count == text.utf8.count {
             return cleaned
         }
         return String(cleaned.prefix(48)) + "… (\(text.count)字)"
