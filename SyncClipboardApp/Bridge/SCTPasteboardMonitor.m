@@ -188,10 +188,10 @@ static BOOL SCTIsStrongBinaryFileUTI(NSString *uti) {
     if (!type) {
         return NO;
     }
+    // 注意：不包含宽泛的 UTTypePackage，防止相册 Live Photo 包（com.apple.live-photo-bundle）被误判为压缩包文件
     return [type conformsToType:UTTypeArchive] ||
            [type conformsToType:UTTypePDF] ||
            [type conformsToType:UTTypeAudiovisualContent] ||
-           [type conformsToType:UTTypePackage] ||
            [type conformsToType:UTTypeExecutable] ||
            [type conformsToType:UTTypeDiskImage];
 }
@@ -204,6 +204,9 @@ static BOOL SCTIsConcreteFileContentUTI(NSString *uti) {
     if ([lower hasPrefix:@"dyn."] || [lower isEqualToString:@"com.apple.itunes.ipa"]) {
         return YES;
     }
+    if ([lower containsString:@"live-photo"] || [lower hasPrefix:@"com.apple.photos."]) {
+        return NO;
+    }
     UTType *type = [UTType typeWithIdentifier:uti];
     if (!type) {
         return NO;
@@ -213,7 +216,6 @@ static BOOL SCTIsConcreteFileContentUTI(NSString *uti) {
     }
     return [type conformsToType:UTTypeData] ||
            [type conformsToType:UTTypeContent] ||
-           [type conformsToType:UTTypePackage] ||
            [type conformsToType:UTTypeArchive];
 }
 
@@ -381,21 +383,31 @@ static BOOL SCTComputeSizeAtURL(NSFileManager *fm, NSURL *url, int64_t limitByte
     return YES;
 }
 
-/// 在回调内同步完成安全大小检查与内核态磁盘拷贝（APFS 上触发 CoW 零内存克隆），绝不将大文件读入 RAM
-static NSURL * _Nullable SCTStageFileURLSync(
+@interface SCTStageFileResult : NSObject
+@property (nonatomic, strong, nullable) NSURL *stagedURL;
+@property (nonatomic, assign) int64_t stagedBytes;
+@property (nonatomic, copy, nullable) NSString *skippedReason;
+@property (nonatomic, assign) BOOL exceededLimit;
+@end
+
+@implementation SCTStageFileResult
+@end
+
+/// 在回调内同步完成安全大小检查与内核态磁盘拷贝（APFS 上触发 CoW 零内存克隆），绝不将大文件读入 RAM；
+/// 使用堆托管结果对象返回，彻底避免 @autoreleasepool 与 __autoreleasing out 参数组合引发的悬垂指针崩溃。
+static SCTStageFileResult *SCTStageFileURLSync(
     NSURL *sourceURL,
     BOOL needsSecurityScope,
     NSString * _Nullable suggestedName,
     NSString * _Nullable loadedUTI,
     NSURL *stagingDir,
     int64_t maxFileSizeBytes,
-    int64_t accumulatedBytes,
-    int64_t *outStagedBytes,
-    NSString * _Nullable * _Nullable outSkippedReason
+    int64_t accumulatedBytes
 ) {
+    SCTStageFileResult *result = [[SCTStageFileResult alloc] init];
     @autoreleasepool {
         if (!sourceURL || !sourceURL.isFileURL || sourceURL.path.length == 0) {
-            return nil;
+            return result;
         }
         BOOL didStartScope = NO;
         if (needsSecurityScope) {
@@ -412,21 +424,20 @@ static NSURL * _Nullable SCTStageFileURLSync(
             if (didStartScope) {
                 [sourceURL stopAccessingSecurityScopedResource];
             }
-            return nil;
+            return result;
         }
 
         if (maxFileSizeBytes > 0 && (singleExceeded || (accumulatedBytes + itemSize) > maxFileSizeBytes)) {
-            if (outSkippedReason) {
-                int64_t displaySize = singleExceeded ? itemSize : (accumulatedBytes + itemSize);
-                *outSkippedReason = [NSString stringWithFormat:@"跳过剪贴板文件 %@：大小 %@ 超出上限 %@",
-                                     targetName,
-                                     SCTFormatByteSize(displaySize),
-                                     SCTFormatByteSize(maxFileSizeBytes)];
-            }
+            int64_t displaySize = singleExceeded ? itemSize : (accumulatedBytes + itemSize);
+            result.exceededLimit = YES;
+            result.skippedReason = [NSString stringWithFormat:@"跳过剪贴板文件 %@：大小 %@ 超出上限 %@",
+                                    targetName,
+                                    SCTFormatByteSize(displaySize),
+                                    SCTFormatByteSize(maxFileSizeBytes)];
             if (didStartScope) {
                 [sourceURL stopAccessingSecurityScopedResource];
             }
-            return nil;
+            return result;
         }
 
         NSURL *destURL = SCTUniqueDestinationURLInDirectory(fm, stagingDir, targetName);
@@ -436,16 +447,15 @@ static NSURL * _Nullable SCTStageFileURLSync(
             [sourceURL stopAccessingSecurityScopedResource];
         }
         if (!copied) {
-            if (outSkippedReason && copyError) {
-                *outSkippedReason = [NSString stringWithFormat:@"读取剪贴板文件 %@ 失败：%@", targetName, copyError.localizedDescription];
+            if (copyError) {
+                result.skippedReason = [NSString stringWithFormat:@"读取剪贴板文件 %@ 失败：%@", targetName, copyError.localizedDescription];
             }
-            return nil;
+            return result;
         }
-        if (outStagedBytes) {
-            *outStagedBytes = itemSize;
-        }
-        return destURL;
+        result.stagedURL = destURL;
+        result.stagedBytes = itemSize;
     }
+    return result;
 }
 
 #pragma mark - NSItemProvider 文件判定与候选 UTI 计划
@@ -487,8 +497,8 @@ static BOOL SCTIsProviderLikelyFileItem(NSItemProvider *provider) {
         }
     }
 
-    // 1. 强信号：显式 public.file-url、系统文件 App FileProvider 标记、或支持就地打开的文件表示（如文件 App / 分享面板文件）
-    if (hasExplicitFileURL || hasFileProviderMarker || openInPlaceTypes.count > 0) {
+    // 1. 强信号：显式 public.file-url 或系统文件 App FileProvider 标记（无论文件本身是压缩包、.txt 还是图片文件）
+    if (hasExplicitFileURL || hasFileProviderMarker) {
         return YES;
     }
 
@@ -497,18 +507,30 @@ static BOOL SCTIsProviderLikelyFileItem(NSItemProvider *provider) {
         return YES;
     }
 
-    // 3. 若同时带有网页/富文本类型（如 Safari 分享链接、备忘录富文本），排除非文件误判
+    // 3. 普通图片复制（相册、截图、微信、Safari 等，不含 FileProvider 标记与压缩包 UTI）直接放行至无损图片通道
+    if (hasImage) {
+        return NO;
+    }
+
+    // 4. 若同时带有网页/富文本类型（如 Safari 分享链接、备忘录富文本），排除非文件误判
     if (hasRichOrWeb) {
         return NO;
     }
 
-    // 4. 其他具体文件类型 UTI（如 .json/.md/.csv/.py/.yaml 等）
+    // 5. 其他具体文档类 UTI（如 .json/.md/.csv/.py/.yaml 等）
     if (hasConcreteFile) {
         return YES;
     }
 
-    // 5. 纯文本类文件通过分享面板拷贝（不含网页/富文本/图片，但带有带扩展名的 suggestedName，如 notes.txt）
-    if (!hasImage && SCTHasPlausibleFileExtension(provider.suggestedName)) {
+    // 6. 支持就地打开的非图片/非富文本文件表示（例如部分 App 分享面板拷贝 .txt 文件）
+    for (NSString *uti in openInPlaceTypes) {
+        if (!SCTIsInternalMetadataUTI(uti) && !SCTIsImageUTI(uti) && !SCTIsRichTextOrWebLinkUTI(uti)) {
+            return YES;
+        }
+    }
+
+    // 7. 纯文本类文件通过分享面板拷贝（不含网页/富文本/图片，但带有带扩展名的 suggestedName，如 notes.txt）
+    if (SCTHasPlausibleFileExtension(provider.suggestedName)) {
         return YES;
     }
 
@@ -1111,11 +1133,8 @@ static NSURL * _Nullable SCTParseFileURLObject(id _Nullable rawFileVal) {
                 return;
             }
             // 必须在回调闭包内同步完成安全拷贝（当 isInPlace==NO 时回调结束系统会立刻删除临时文件）
-            int64_t stagedSize = 0;
-            NSString *skipReason = nil;
-            NSURL *stagedURL = SCTStageFileURLSync(url, isInPlace, suggestedName, uti, stagingDir, maxBytes, accumulatedBytes, &stagedSize, &skipReason);
-            BOOL exceeded = (!stagedURL && skipReason != nil && [skipReason containsString:@"超出上限"]);
-            settleOnce(stagedURL, stagedSize, skipReason, exceeded);
+            SCTStageFileResult *res = SCTStageFileURLSync(url, isInPlace, suggestedName, uti, stagingDir, maxBytes, accumulatedBytes);
+            settleOnce(res.stagedURL, res.stagedBytes, res.skippedReason, res.exceededLimit);
         }];
     } else {
         createdProgress = [provider loadFileRepresentationForTypeIdentifier:uti completionHandler:^(NSURL * _Nullable url, NSError * _Nullable error) {
@@ -1124,11 +1143,8 @@ static NSURL * _Nullable SCTParseFileURLObject(id _Nullable rawFileVal) {
                 return;
             }
             // loadFileRepresentation 返回的 url 仅在本回调执行期间有效，必须同步流式拷贝至暂存目录
-            int64_t stagedSize = 0;
-            NSString *skipReason = nil;
-            NSURL *stagedURL = SCTStageFileURLSync(url, NO, suggestedName, uti, stagingDir, maxBytes, accumulatedBytes, &stagedSize, &skipReason);
-            BOOL exceeded = (!stagedURL && skipReason != nil && [skipReason containsString:@"超出上限"]);
-            settleOnce(stagedURL, stagedSize, skipReason, exceeded);
+            SCTStageFileResult *res = SCTStageFileURLSync(url, NO, suggestedName, uti, stagingDir, maxBytes, accumulatedBytes);
+            settleOnce(res.stagedURL, res.stagedBytes, res.skippedReason, res.exceededLimit);
         }];
     }
 
@@ -1198,11 +1214,8 @@ static NSURL * _Nullable SCTParseFileURLObject(id _Nullable rawFileVal) {
             settleOnce(nil, 0, nil, NO);
             return;
         }
-        int64_t stagedSize = 0;
-        NSString *skipReason = nil;
-        NSURL *stagedURL = SCTStageFileURLSync(candidateURL, YES, suggestedName, nil, stagingDir, maxBytes, accumulatedBytes, &stagedSize, &skipReason);
-        BOOL exceeded = (!stagedURL && skipReason != nil && [skipReason containsString:@"超出上限"]);
-        settleOnce(stagedURL, stagedSize, skipReason, exceeded);
+        SCTStageFileResult *res = SCTStageFileURLSync(candidateURL, YES, suggestedName, nil, stagingDir, maxBytes, accumulatedBytes);
+        settleOnce(res.stagedURL, res.stagedBytes, res.skippedReason, res.exceededLimit);
     }];
 }
 
@@ -1215,15 +1228,13 @@ static NSURL * _Nullable SCTParseFileURLObject(id _Nullable rawFileVal) {
         if (!candidateURL || !candidateURL.isFileURL) {
             continue;
         }
-        int64_t stagedSize = 0;
-        NSString *skipReason = nil;
-        NSURL *stagedURL = SCTStageFileURLSync(candidateURL, YES, nil, nil, context.stagingDir, context.maxBytes, context.accumulatedBytes, &stagedSize, &skipReason);
-        if (stagedURL) {
-            [context.resolvedFiles addObject:stagedURL];
-            context.accumulatedBytes += stagedSize;
-        } else if (skipReason.length > 0 && !context.firstSkippedReason) {
-            context.firstSkippedReason = skipReason;
-            if ([skipReason containsString:@"超出上限"]) {
+        SCTStageFileResult *res = SCTStageFileURLSync(candidateURL, YES, nil, nil, context.stagingDir, context.maxBytes, context.accumulatedBytes);
+        if (res.stagedURL) {
+            [context.resolvedFiles addObject:res.stagedURL];
+            context.accumulatedBytes += res.stagedBytes;
+        } else if (res.skippedReason.length > 0 && !context.firstSkippedReason) {
+            context.firstSkippedReason = res.skippedReason;
+            if (res.exceededLimit) {
                 context.sizeLimitHit = YES;
                 break;
             }
