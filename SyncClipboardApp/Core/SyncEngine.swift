@@ -362,6 +362,11 @@ final class SyncEngine: ObservableObject {
             maxCount: config.clampedMaxHistoryCount
         )
 
+        // 4.5 同步剪贴板文件提取大小上限与暂存目录（用于流式物化前置拦截超大文件）
+        let pbMonitor = SCTPasteboardMonitor.shared()
+        pbMonitor.maxFileSizeBytes = config.maxFileSizeBytes
+        pbMonitor.stagingParentDirectoryURL = SharedContainer.tempTransferDirURL
+
         // 5. 更新连接状态标签
         if !config.isConfigured {
             status.connectionState = "未配置"
@@ -515,10 +520,20 @@ final class SyncEngine: ObservableObject {
     // MARK: - 本地剪贴板静默监听 & 文件选择主动上传
 
     private func startPasteboardObserver() {
-        SCTPasteboardMonitor.shared().startMonitoring { [weak self] payload in
+        let monitor = SCTPasteboardMonitor.shared()
+        monitor.maxFileSizeBytes = config.maxFileSizeBytes
+        monitor.stagingParentDirectoryURL = SharedContainer.tempTransferDirURL
+        monitor.startMonitoring { [weak self] payload in
             Task { @MainActor in
-                guard let self = self else { return }
-                guard self.config.isConfigured, self.config.syncEnabled, self.config.autoPush else { return }
+                guard let self = self,
+                      self.config.isConfigured,
+                      self.config.syncEnabled,
+                      self.config.autoPush else {
+                    if let stagingDir = payload.stagingDirectoryURL {
+                        try? FileManager.default.removeItem(at: stagingDir)
+                    }
+                    return
+                }
                 await self.handleLocalClipboardChanged(payload, manual: false)
             }
         }
@@ -530,7 +545,14 @@ final class SyncEngine: ObservableObject {
             persistStatus(reloadWidget: true)
             return
         }
-        let payload = SCTPasteboardMonitor.shared().readCurrentPayload()
+        let monitor = SCTPasteboardMonitor.shared()
+        monitor.maxFileSizeBytes = config.maxFileSizeBytes
+        monitor.stagingParentDirectoryURL = SharedContainer.tempTransferDirURL
+        let payload = await withCheckedContinuation { continuation in
+            monitor.readCurrentPayloadAsync { resolvedPayload in
+                continuation.resume(returning: resolvedPayload)
+            }
+        }
         await handleLocalClipboardChanged(payload, manual: manual)
     }
 
@@ -561,6 +583,12 @@ final class SyncEngine: ObservableObject {
     }
 
     private func handleLocalClipboardChanged(_ payload: SCTClipboardPayload, manual: Bool) async {
+        defer {
+            if let stagingDir = payload.stagingDirectoryURL {
+                try? FileManager.default.removeItem(at: stagingDir)
+            }
+        }
+
         switch payload.kind {
         case .text:
             guard config.syncText || manual else { return }
@@ -574,11 +602,19 @@ final class SyncEngine: ObservableObject {
             await uploadImageProfile(imageData, fileExtension: ext, force: manual)
 
         case .file:
+            if let reason = payload.skippedReason, !reason.isEmpty {
+                appendLog(direction: "• 系统", summary: reason)
+            }
             guard let fileURLs = payload.fileURLs, !fileURLs.isEmpty else { return }
             await uploadFilesList(fileURLs, force: manual)
 
         case .empty:
-            if manual {
+            if let reason = payload.skippedReason, !reason.isEmpty {
+                appendLog(direction: "• 系统", summary: reason)
+                if manual {
+                    reportLocalError(reason)
+                }
+            } else if manual {
                 appendLog(direction: "• 系统", summary: "当前本机剪贴板为空，无需上传")
             }
         @unknown default:
@@ -1760,7 +1796,7 @@ final class SyncEngine: ObservableObject {
     }
 
     private func isAlreadyMatchingLocalPasteboard(_ dto: ProfileDto) -> Bool {
-        let local = SCTPasteboardMonitor.shared().readCurrentPayload()
+        let local = SCTPasteboardMonitor.shared().readLightweightPayloadForMatching()
         if dto.type == .text && local.kind == .text, let localText = local.text {
             let localHash = CryptoHelper.sha256UpperHex(localText)
             return CryptoHelper.sha256Equal(localHash, dto.hash)
@@ -2059,9 +2095,17 @@ final class SyncEngine: ObservableObject {
     }
 
     private func clearAllShareStagingDirs() {
+        let fm = FileManager.default
         let root = Self.shareStagingRootURL
-        if FileManager.default.fileExists(atPath: root.path) {
-            try? FileManager.default.removeItem(at: root)
+        if fm.fileExists(atPath: root.path) {
+            try? fm.removeItem(at: root)
+        }
+        // 同时清扫上次进程异常中止可能遗留的剪贴板文件暂存目录（pb_stage_*）
+        let transferRoot = SharedContainer.tempTransferDirURL
+        if let entries = try? fm.contentsOfDirectory(at: transferRoot, includingPropertiesForKeys: nil) {
+            for entry in entries where entry.lastPathComponent.hasPrefix("pb_stage_") {
+                try? fm.removeItem(at: entry)
+            }
         }
     }
 
